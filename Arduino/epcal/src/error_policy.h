@@ -105,11 +105,13 @@ enum RecoveryUi : uint8_t {
  */
 struct ErrorState {
   uint32_t magic;
-  uint32_t failures;      // Consecutive failed boots, of any kind
+  uint32_t failures;      // Consecutive failed boots since the last progress
   uint8_t shown_problem;  // Problem whose screen is on the panel, or NONE
+  uint8_t failing_layer;  // ErrorLayer of the last named failure, or NONE
 };
 
-#define ERROR_STATE_MAGIC 0xE4C0A701u
+// Changes whenever the struct does, so state left by older firmware is reset
+#define ERROR_STATE_MAGIC 0xE4C0A702u
 
 // HTTPClient error codes the policy cares about, mirrored here to keep this
 // header free of Arduino dependencies.
@@ -225,20 +227,40 @@ inline void error_state_validate(ErrorState* state, bool power_on_reset) {
     state->magic = ERROR_STATE_MAGIC;
     state->failures = 0;
     state->shown_problem = PROBLEM_NONE;
+    state->failing_layer = LAYER_NONE;
   }
 }
 
 /**
- * Count a failed boot. Failures are consecutive regardless of kind: what
- * matters to the user is how long the calendar has been stale.
+ * Count a failed boot.
+ *
+ * The layers are reached in order — network, Home Assistant, integration —
+ * so failing at a later layer than last time means the earlier one works
+ * again. That is a success for the earlier problem: the count restarts, and
+ * the new problem gets its own silent retries before its screen. (After a
+ * power cut the router is often back before Home Assistant is.)
+ *
+ * Failing earlier than last time, a different problem in the same layer, or
+ * a local fault (PROBLEM_NONE) is not progress and keeps counting.
+ *
+ * shown_problem is left alone: it records what is on the panel, which only
+ * a redraw changes.
  */
-inline void error_state_record_failure(ErrorState* state, Problem /*problem*/) {
+inline void error_state_record_failure(ErrorState* state, Problem problem) {
+  const ErrorLayer layer = error_layer(problem);
+  if (layer != LAYER_NONE) {
+    if (state->failing_layer != LAYER_NONE && layer > state->failing_layer) {
+      state->failures = 0;
+    }
+    state->failing_layer = (uint8_t)layer;
+  }
   state->failures++;
 }
 
 inline void error_state_record_success(ErrorState* state) {
   state->failures = 0;
   state->shown_problem = PROBLEM_NONE;
+  state->failing_layer = LAYER_NONE;
 }
 
 /** Record that this problem's screen is (about to be) on the panel. */

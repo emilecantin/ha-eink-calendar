@@ -213,8 +213,15 @@ but with the same counter, thresholds and retry delays. The rules live in
 | 5 | Full-screen error, drawn once per problem (a different problem redraws). Retry delay becomes 5 min |
 | 8+ | Retry every 15 min (the cap) |
 | first success | Counter and shown-screen marker cleared; the calendar comes back |
+| failing at a later layer than last time | Counter restarts at 1 (see below) |
 
-- **State** — `errorState` (`failures`, `shown_problem`) is `RTC_NOINIT`, not `RTC_DATA`:
+- **Getting further counts as a success** — the layers are reached in order (network →
+  Home Assistant → integration), so failing at a later layer than last time means the
+  earlier problem is fixed. The counter restarts and the new problem gets its own
+  silent retries before its screen (after a power cut the router is usually back before
+  HA). Failing earlier, a different problem in the same layer, or a local fault keeps
+  counting. The old screen stays on the panel until the new one is due.
+- **State** — `errorState` (`failures`, `shown_problem`, `failing_layer`) is `RTC_NOINIT`, not `RTC_DATA`:
   it survives brownout and watchdog resets as well as deep sleep, so a reset during the
   37s error-screen refresh doesn't restart the fast retries. A magic word guards the
   uninitialised memory; a power-on reset clears it (reconnecting power = "try again now").
