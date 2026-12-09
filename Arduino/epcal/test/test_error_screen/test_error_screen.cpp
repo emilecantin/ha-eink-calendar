@@ -368,6 +368,15 @@ void test_retry_line_states_the_slowest_cadence(void) {
 // hold is that no *fixed* sentence is cut: every body line has to end in
 // sentence punctuation, which a truncated line would not (the only variable
 // line, "Address: ...", is exempt — an overlong URL may be cut).
+void test_every_title_fits_at_double_size(void) {
+    // The title is drawn at twice the body size, so it has half the room.
+    for (int p = PROBLEM_WIFI_FAILED; p <= PROBLEM_DOWNLOAD_FAILED; p++) {
+        ErrorScreen screen = build(context_for((Problem)p));
+        TEST_ASSERT_TRUE(strlen(screen.title) > 0);
+        TEST_ASSERT_TRUE(strlen(screen.title) <= ERROR_SCREEN_TITLE_CHARS);
+    }
+}
+
 void test_no_fixed_sentence_is_truncated(void) {
     for (int i = 0; i < PROBLEM_COUNT; i++) {
         ErrorContext ctx = context_for(ALL_PROBLEMS[i]);
@@ -491,6 +500,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_no_screen_says_to_hold_boot_while_powering_up);
     RUN_TEST(test_address_problems_without_a_qr_say_how_to_change_it);
     RUN_TEST(test_scheme_mixups_are_hinted);
+    RUN_TEST(test_every_title_fits_at_double_size);
     RUN_TEST(test_no_fixed_sentence_is_truncated);
     RUN_TEST(test_lines_are_wrapped_sentences_not_cut_ones);
     RUN_TEST(test_overlong_inputs_still_fit);

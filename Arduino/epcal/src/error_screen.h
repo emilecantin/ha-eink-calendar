@@ -28,6 +28,8 @@
 
 // Font24 is 17 px wide; with 50 px margins a 1304 px panel fits 70 characters.
 #define ERROR_SCREEN_LINE_CHARS 70
+// The title is drawn at double size (34 px per character): half the room.
+#define ERROR_SCREEN_TITLE_CHARS 35
 #define ERROR_SCREEN_MAX_LINES 7
 #define ERROR_SCREEN_QR_CHARS 127
 

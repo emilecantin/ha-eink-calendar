@@ -132,6 +132,34 @@ void display_show_error(const char* message) {
 /**
  * Helper: draw a QR code onto the current Paint image at (x, y) with given pixel scale.
  */
+/**
+ * Draw text at an integer multiple of a font's size. The library's largest
+ * font is 24 px, too small for a heading read from across a room.
+ *
+ * Characters outside the font's range (0x20..0x7E) are skipped: the glyph
+ * table has nothing for them and the lookup would read past its end.
+ */
+static void drawStringScaled(int x, int y, const char* text, sFONT* font, int scale) {
+  const int bytesPerRow = (font->Width + 7) / 8;
+  for (; *text != '\0'; text++, x += font->Width * scale) {
+    const unsigned char c = (unsigned char)*text;
+    if (c < 0x20 || c > 0x7E) continue;
+    if (x + font->Width * scale > CHUNK_WIDTH) break;
+    const unsigned char* glyph = &font->table[(c - ' ') * font->Height * bytesPerRow];
+    for (int row = 0; row < font->Height; row++) {
+      for (int col = 0; col < font->Width; col++) {
+        if (glyph[row * bytesPerRow + col / 8] & (0x80 >> (col % 8))) {
+          for (int dy = 0; dy < scale; dy++) {
+            for (int dx = 0; dx < scale; dx++) {
+              Paint_SetPixel(x + col * scale + dx, y + row * scale + dy, BLACK);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 static void drawQRCode(QRCode* qrcode, int x, int y, int scale) {
   int size = qrcode->size;
   for (int qy = 0; qy < size; qy++) {
@@ -169,10 +197,13 @@ bool display_show_error_screen(const ErrorScreen* screen) {
 
   Paint_NewImage(image, CHUNK_WIDTH, CHUNK_HEIGHT, 0, WHITE);
 
-  // === BLACK LAYER - TOP HALF: status rows, cause and recovery ===
+  // === BLACK LAYER - TOP HALF: title, status rows, cause and recovery ===
   Paint_Clear(WHITE);
+  // Title in black at double size: red at body size was too faint to be
+  // the first thing seen.
+  drawStringScaled(50, 20, screen->title, &Font24, 2);
   for (int i = 0; i < 3; i++) {
-    Paint_DrawString_EN(50, 90 + i * 40, screen->status[i], &Font24, WHITE, BLACK);
+    Paint_DrawString_EN(50, 95 + i * 40, screen->status[i], &Font24, WHITE, BLACK);
   }
   for (int i = 0; i < screen->line_count; i++) {
     Paint_DrawString_EN(50, 230 + i * 36, screen->lines[i], &Font24, WHITE, BLACK);
@@ -193,11 +224,9 @@ bool display_show_error_screen(const ErrorScreen* screen) {
   Paint_DrawString_EN(50, 335, screen->retry, &Font24, WHITE, BLACK);
   EPD_12in48B_SendBlack2(image);
 
-  // === RED LAYER: title on the top half ===
+  // === RED LAYER: nothing ===
   Paint_Clear(WHITE);
-  Paint_DrawString_EN(50, 30, screen->title, &Font24, WHITE, BLACK);
   EPD_12in48B_SendRed1(image);
-  Paint_Clear(WHITE);
   EPD_12in48B_SendRed2(image);
 
   EPD_12in48B_TurnOnDisplay();
