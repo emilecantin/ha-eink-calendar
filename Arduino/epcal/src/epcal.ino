@@ -116,7 +116,9 @@ bool attemptRecovery(Problem* problem);
 bool rediscoverHomeAssistant();
 void failBoot(Problem problem, bool settingUp);
 bool showErrorScreen(Problem problem, const char* wifiSsid = NULL);
-bool serveHaUrlForm(unsigned long timeoutMs);
+enum FormOutcome { FORM_TIMED_OUT, FORM_SUBMITTED, FORM_HA_ANSWERED };
+FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant);
+bool homeAssistantAnswers();
 void enterDeepSleep(uint32_t seconds);
 uint32_t effectiveSleepSeconds(uint32_t commanded, uint32_t fallback);
 bool isSetupButtonHeld();
@@ -725,24 +727,33 @@ bool promptForHaUrl() {
   // Show QR code on display pointing to our IP
   display_show_ha_config_screen(formUrl.c_str());
 
-  return serveHaUrlForm(300000);
+  // No address to probe yet: just wait for the user
+  return serveHaUrlForm(ERROR_RECOVERY_UI_WINDOW_S * 1000UL, false) == FORM_SUBMITTED;
 }
 
 /**
  * Serve a web form on the current WiFi IP so the user can enter the HA URL.
  * Blocks until submission or timeout; the caller is responsible for having
  * put the address on the panel.
- * Returns true if the user submitted a URL (saved to config), false on timeout.
+ *
+ * @param probeHomeAssistant  Also try the stored address once a minute, and
+ *        stop as soon as it answers. The form is offered because HA is
+ *        unreachable — but most outages end by themselves, and without this
+ *        the device would sit on the form for the whole window while HA is
+ *        already back.
  */
-bool serveHaUrlForm(unsigned long timeoutMs) {
+FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant) {
   Serial.printf("Starting HA URL config server at http://%s\n",
                 WiFi.localIP().toString().c_str());
 
   WebServer server(80);
   volatile bool submitted = false;
+  // When the form was last loaded (0 = never): someone may be typing
+  unsigned long lastFormLoad = 0;
 
   // Serve the config form
-  server.on("/", HTTP_GET, [&server]() {
+  server.on("/", HTTP_GET, [&server, &lastFormLoad]() {
+    lastFormLoad = millis() | 1;
     server.send(200, "text/html",
       "<!DOCTYPE html><html><head>"
       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -832,10 +843,25 @@ bool serveHaUrlForm(unsigned long timeoutMs) {
   esp_task_wdt_delete(NULL);
 
   // Wait for submission or timeout
+  const unsigned long PROBE_INTERVAL_MS = 60000;
   unsigned long start = millis();
+  unsigned long lastProbe = start;
+  bool haAnswered = false;
   while (!submitted && (millis() - start < timeoutMs)) {
     server.handleClient();
     delay(10);
+
+    // The page doesn't respond during a probe (up to one request timeout)
+    // ...and is skipped while someone has the form open: a restart would
+    // throw away the address they are typing.
+    const bool formInUse = lastFormLoad != 0 && millis() - lastFormLoad < 180000;
+    if (probeHomeAssistant && !formInUse && millis() - lastProbe >= PROBE_INTERVAL_MS) {
+      if (homeAssistantAnswers()) {
+        haAnswered = true;
+        break;
+      }
+      lastProbe = millis();
+    }
   }
 
   server.stop();
@@ -843,11 +869,28 @@ bool serveHaUrlForm(unsigned long timeoutMs) {
 
   if (submitted) {
     Serial.println("User submitted HA URL");
-    return true;
+    return FORM_SUBMITTED;
+  }
+  if (haAnswered) {
+    Serial.println("Home Assistant answers again");
+    return FORM_HA_ANSWERED;
   }
 
   Serial.println("Config server timed out");
-  return false;
+  return FORM_TIMED_OUT;
+}
+
+/**
+ * Whether Home Assistant answers at the stored address: an announce that
+ * gets an HTTP 200 back. Announcing is what every boot may do anyway, needs
+ * no authentication, and proves name lookup, connection, TLS and HA itself.
+ */
+bool homeAssistantAnswers() {
+  String mac = getDeviceMac();
+  String name = getDeviceName();
+  AnnounceResponse resp = http_announce(config.ha_url, mac.c_str(),
+                                         name.c_str(), FIRMWARE_VERSION);
+  return resp.http_code == 200;
 }
 
 // Handle for the HTTPS redirect background task
@@ -1034,11 +1077,22 @@ bool showErrorScreen(Problem problem, const char* wifiSsid) {
 
   if (serveForm) {
     // The screen's QR code points at this form for the next ten minutes
-    if (serveHaUrlForm(ERROR_RECOVERY_UI_WINDOW_S * 1000UL)) {
-      // New address saved: start over with it, as a fresh setup
-      error_state_record_success(&errorState);
-      delay(500);
-      ESP.restart();
+    switch (serveHaUrlForm(ERROR_RECOVERY_UI_WINDOW_S * 1000UL, true)) {
+      case FORM_SUBMITTED:
+        // New address saved: start over with it, as a fresh setup
+        error_state_record_success(&errorState);
+        delay(500);
+        ESP.restart();
+        break;
+      case FORM_HA_ANSWERED:
+        // The outage ended by itself: run a normal boot now. The error
+        // state is kept — only a completed check-in is a success — and the
+        // cleared fingerprint makes that boot redraw the calendar.
+        delay(500);
+        ESP.restart();
+        break;
+      case FORM_TIMED_OUT:
+        break;
     }
   }
   return true;

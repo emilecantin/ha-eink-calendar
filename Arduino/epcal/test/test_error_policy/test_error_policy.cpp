@@ -348,10 +348,12 @@ void test_screen_drawn_once_per_problem(void) {
 
 void test_screen_redrawn_when_the_problem_changes(void) {
     // Still the Home Assistant layer, but now it answers and rejects TLS:
-    // the advice on the panel is wrong, so it is replaced straight away.
+    // the advice on the panel is wrong, so it is replaced — once the new
+    // diagnosis has repeated (see the "twice in a row" tests).
     ErrorState state = state_after_failures(5, PROBLEM_HA_NO_ANSWER);
     error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
 
+    error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
     error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
     TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_TLS_REJECTED));
 }
@@ -487,14 +489,93 @@ void test_the_count_restarts_at_most_once_per_layer(void) {
     TEST_ASSERT_EQUAL_UINT32(4, state.failures);
 }
 
-void test_a_different_problem_in_the_same_layer_replaces_the_screen_at_once(void) {
-    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
-    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
-    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+void test_a_same_layer_change_must_repeat_before_replacing_the_screen(void) {
+    // One odd result is usually noise (a lookup failing once while HA is
+    // down). Seen twice in a row, the diagnosis has really changed.
+    ErrorState state = state_after_failures(6, PROBLEM_HA_NO_ANSWER);
     error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
-    error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
-    TEST_ASSERT_EQUAL_UINT32(2, state.failures);
-    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_TLS_REJECTED));
+
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NAME_NOT_FOUND));
+
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_NAME_NOT_FOUND));
+}
+
+void test_two_problems_alternating_in_one_layer_never_redraw(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+    for (int i = 0; i < 10; i++) {
+        error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+        TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NAME_NOT_FOUND));
+        error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+        TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+    }
+}
+
+void test_a_screen_whose_problem_is_gone_is_replaced_even_if_others_alternate(void) {
+    // "Device unknown" is showing but no longer happens; two other
+    // integration problems alternate and never repeat. The advice on the
+    // panel is simply wrong, so after a few boots it goes.
+    ErrorState state = state_after_failures(6, PROBLEM_DEVICE_UNKNOWN);
+    error_state_mark_shown(&state, PROBLEM_DEVICE_UNKNOWN);
+
+    const Problem seq[] = {PROBLEM_HA_ERROR, PROBLEM_DOWNLOAD_FAILED,
+                           PROBLEM_HA_ERROR, PROBLEM_DOWNLOAD_FAILED};
+    for (int i = 0; i < ERROR_SHOWN_ABSENT_LIMIT; i++) {
+        TEST_ASSERT_FALSE(error_should_draw_screen(&state, seq[i]));
+        error_state_record_failure(&state, seq[i]);
+    }
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_DOWNLOAD_FAILED));
+
+    // ...and the new screen is then stable against the same alternation
+    error_state_mark_shown(&state, PROBLEM_DOWNLOAD_FAILED);
+    for (int i = 0; i < 10; i++) {
+        error_state_record_failure(&state, PROBLEM_HA_ERROR);
+        TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_ERROR));
+        error_state_record_failure(&state, PROBLEM_DOWNLOAD_FAILED);
+        TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_DOWNLOAD_FAILED));
+    }
+}
+
+void test_a_local_fault_does_not_break_a_repeat(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_DEVICE_UNKNOWN);
+    error_state_mark_shown(&state, PROBLEM_DEVICE_UNKNOWN);
+    error_state_record_failure(&state, PROBLEM_DOWNLOAD_FAILED);
+    error_state_record_failure(&state, PROBLEM_NONE);
+    error_state_record_failure(&state, PROBLEM_DOWNLOAD_FAILED);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_DOWNLOAD_FAILED));
+}
+
+void test_the_repeat_must_be_of_the_problem_asked_about(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_TLS_REJECTED));
+}
+
+void test_success_and_power_on_forget_the_streaks(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    error_state_record_success(&state);
+    TEST_ASSERT_EQUAL(PROBLEM_NONE, state.last_problem);
+    TEST_ASSERT_EQUAL_UINT8(0, state.repeats);
+    TEST_ASSERT_EQUAL_UINT8(0, state.shown_absent);
+
+    error_state_record_failure(&state, PROBLEM_HA_NAME_NOT_FOUND);
+    error_state_validate(&state, true);
+    TEST_ASSERT_EQUAL(PROBLEM_NONE, state.last_problem);
+    TEST_ASSERT_EQUAL_UINT8(0, state.repeats);
+    TEST_ASSERT_EQUAL_UINT8(0, state.shown_absent);
+}
+
+void test_a_later_layer_still_replaces_the_screen_at_once(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_ERROR);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_ERROR));
 }
 
 void test_falling_back_waits_for_the_threshold_even_during_setup(void) {
@@ -547,7 +628,10 @@ void test_during_setup_the_screen_is_still_drawn_once_per_problem(void) {
     error_state_mark_shown(&state, PROBLEM_AWAITING_SETUP);
     error_state_record_failure(&state, PROBLEM_AWAITING_SETUP);
     TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_AWAITING_SETUP, true));
+    // During setup a change in the same layer is real, and shown at once
+    error_state_record_failure(&state, PROBLEM_NOT_INSTALLED);
     TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_NOT_INSTALLED, true));
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_NOT_INSTALLED, false));
 }
 
 void test_awaiting_setup_keeps_polling_quickly_for_a_while(void) {
@@ -649,7 +733,13 @@ int main(int argc, char** argv) {
     RUN_TEST(test_getting_less_far_keeps_counting);
     RUN_TEST(test_flapping_between_two_layers_still_backs_off_and_shows_a_screen);
     RUN_TEST(test_the_count_restarts_at_most_once_per_layer);
-    RUN_TEST(test_a_different_problem_in_the_same_layer_replaces_the_screen_at_once);
+    RUN_TEST(test_a_same_layer_change_must_repeat_before_replacing_the_screen);
+    RUN_TEST(test_two_problems_alternating_in_one_layer_never_redraw);
+    RUN_TEST(test_a_screen_whose_problem_is_gone_is_replaced_even_if_others_alternate);
+    RUN_TEST(test_a_local_fault_does_not_break_a_repeat);
+    RUN_TEST(test_the_repeat_must_be_of_the_problem_asked_about);
+    RUN_TEST(test_success_and_power_on_forget_the_streaks);
+    RUN_TEST(test_a_later_layer_still_replaces_the_screen_at_once);
     RUN_TEST(test_falling_back_waits_for_the_threshold_even_during_setup);
     RUN_TEST(test_a_different_problem_in_the_same_layer_keeps_counting);
     RUN_TEST(test_a_local_fault_keeps_counting);

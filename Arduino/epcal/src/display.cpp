@@ -322,6 +322,9 @@ void display_show_ha_config_screen(const char* url) {
   Paint_DrawString_EN(50, 120, "2. Entrez l'URL de Home Assistant", &Font16, WHITE, BLACK);
   Paint_DrawString_EN(50, 150, "   (ex: http://homeassistant.local:8123)", &Font16, WHITE, BLACK);
   Paint_DrawString_EN(50, 180, "3. Cliquez 'Save'", &Font16, WHITE, BLACK);
+  // The form is only served for a while: say so, and how to get it back
+  Paint_DrawString_EN(50, 240, "Page ouverte pendant 10 minutes.", &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 270, "Ensuite: debranchez et rebranchez l'appareil.", &Font16, WHITE, BLACK);
   EPD_12in48B_SendBlack2(image);
 
   // === RED LAYER - empty ===
