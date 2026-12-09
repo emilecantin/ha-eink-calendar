@@ -177,7 +177,7 @@ make monitor
 
 ### Firmware Flow
 
-1. WiFi connect (WiFiManager with "EinkCal-Setup" AP)
+1. WiFi connect (WiFiManager with "EinkCal-Setup" AP). A failed connect with saved credentials follows the error policy (problem `wifi_failed`, see below) instead of opening the setup portal on every boot
 2. mDNS discovery for `_home-assistant._tcp`
 3. POST `/api/eink_calendar/announce` with MAC/name/firmware (re-announces every boot, even if already configured, to check for OTA)
 4. If "pending" → problem `awaiting_setup`: error screen with setup instructions, poll every 60s (see "Error policy" below)
@@ -188,19 +188,23 @@ make monitor
 9. Deep sleep for the interval HA commanded on this check-in (RTC memory), falling back to the NVS baseline
 
 Any failure in steps 3-8 leaves through `failBoot()` instead, which sleeps for the
-error policy's retry delay.
+error policy's retry delay. A WiFi failure in step 1 follows the same policy inline in
+`setup()`.
 
 ### Error policy
 
 Every failure after WiFi connects is named as a `Problem` and leaves through one exit,
-`failBoot()` in `epcal.ino`. The rules live in `error_policy.h`, the screen text in
-`error_screen.h` — both pure and natively tested (`make test-esp`).
+`failBoot()` in `epcal.ino`. A WiFi connection failure (`wifi_failed`) is handled inline
+in `setup()` — there is no connection to gather screen details from or to recover over —
+but with the same counter, thresholds and retry delays. The rules live in
+`error_policy.h`, the screen text in `error_screen.h` — both pure and natively tested
+(`make test-esp`).
 
 | Layer | Problems |
 |---|---|
 | Home Assistant (HA can't be reached) | `ha_name_not_found`, `ha_no_answer`, `ha_tls_rejected`, `ha_wrong_address` |
 | Integration (HA answers, not usefully) | `not_installed`, `awaiting_setup`, `device_unknown`, `ha_error`, `bad_reply`, `download_failed` |
-| Network | `wifi_failed` — defined, but **not wired yet**: a WiFi failure still takes the old `handleConnectionFailure()` path (message + 5 min sleep) |
+| Network (saved WiFi can't be joined) | `wifi_failed` |
 
 | Consecutive failed boots | What happens |
 |---|---|
@@ -226,6 +230,17 @@ Every failure after WiFi connects is named as a `Problem` and leaves through one
 - **HA address form** — when an HA-layer screen is drawn, the device stays awake and
   serves the HA-URL form on its own IP for 10 minutes (QR code on the screen); a
   submitted address restarts the device as a fresh setup.
+- **WiFi setup network** — when the `wifi_failed` screen is drawn (5th consecutive
+  failure; 1st while setting up), the "EinkCal-Setup" portal is opened for the same
+  10 minutes so the WiFi settings can be changed. Before that, and on every later boot,
+  a failed connect is silent: the calendar (or the error screen) stays up and the device
+  sleeps for the retry delay. There is no automatic recovery step for this layer.
+- **First-time setup, no HA found** — with no address to retry, the HA-address QR/form
+  screen is shown **once** (5-minute form); later boots keep looking via mDNS quietly,
+  with that screen left up and the usual back-off.
+- **Setup portal timeout** — if the portal closes with no connection during first-time
+  setup or after holding BOOT, the setup screen is left on the panel and the device
+  sleeps 5 minutes. This path is outside the policy (nothing is counted).
 - **"Code:" line** — the problem name plus raw detail from `RequestFailure`
   (`http_client.h`): whether DNS failed, the mbedTLS error, the start of HA's reply.
 - **Local faults** (memory allocation, filesystem) have no problem name and no screen,
@@ -395,7 +410,7 @@ and explanation of why this bug keeps recurring.**
 
 ### WiFiManager Setup Mode
 
-Hold BOOT button (GPIO0) for 2 seconds during startup to enter config mode. Display shows QR codes for WiFi and config URL.
+Hold BOOT button (GPIO0) for 2 seconds during startup to enter config mode. Display shows QR codes for WiFi and config URL. Entering it clears the stored ETag, so the calendar is redrawn over the setup screen at the next successful check-in.
 
 ## Architecture Decisions
 

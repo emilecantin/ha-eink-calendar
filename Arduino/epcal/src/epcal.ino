@@ -109,14 +109,13 @@ WiFiServer httpsRedirectServer(443);
 
 // Forward declarations
 void saveParamsCallback();
-void handleConnectionFailure();
 bool updateCalendar(Problem* problem);
 Problem noteRequestFailure(RequestKind kind, int httpCode, const RequestFailure& failure);
 Problem announceTo(const char* ha_url, bool adopt);
 bool attemptRecovery(Problem* problem);
 bool rediscoverHomeAssistant();
 void failBoot(Problem problem, bool settingUp);
-void showErrorScreen(Problem problem);
+bool showErrorScreen(Problem problem, const char* wifiSsid = NULL);
 bool serveHaUrlForm(unsigned long timeoutMs);
 void enterDeepSleep(uint32_t seconds);
 uint32_t effectiveSleepSeconds(uint32_t commanded, uint32_t fallback);
@@ -296,8 +295,22 @@ void setup() {
   // Try to connect, or start config portal
   // Note: HTTPS redirect on port 443 starts automatically via setAPCallback
   // when the AP comes up, to fix Android 12+ captive portal detection.
+  // A device that has never been fully configured has someone standing at
+  // it, so its error screens appear at the first failure rather than the fifth.
+  bool settingUp = !config.configured;
+
   bool connected = false;
   if (forceSetup) {
+    // The setup screen is about to replace whatever is on the panel. Forget
+    // the calendar's fingerprint first (so the next check-in redraws it even
+    // if the device is reset while the portal is open), and forget any error
+    // screen: someone is at the device, and a problem that persists after
+    // setup must be shown again.
+    cache_clear();
+    cache.etag[0] = '\0';
+    cache.display_valid = false;
+    error_state_record_success(&errorState);
+
     display_show_setup_screen(apName, configUrl);
     connected = wm.startConfigPortal(apName);
     stopHttpsRedirect();
@@ -306,14 +319,38 @@ void setup() {
     wm.setEnableConfigPortal(false);
     connected = wm.autoConnect(apName);
     if (!connected) {
-      Serial.println("WiFi connection failed, starting setup portal...");
-      display_show_setup_screen(apName, configUrl);
-      connected = wm.startConfigPortal(apName);
-      stopHttpsRedirect();
-      if (connected) {
-        cache_clear();
-        Serial.println("Cache cleared after WiFi reconfiguration");
+      // The network layer follows the same policy as the others: a failure
+      // is silent (the calendar stays up, quick retry) until it has lasted
+      // long enough; then the error screen is drawn once, with the setup
+      // network open for ten minutes so the WiFi settings can be changed.
+      error_state_record_failure(&errorState, PROBLEM_WIFI_FAILED);
+      Serial.printf("WiFi connection failed (consecutive failures: %lu)\n",
+                    (unsigned long)errorState.failures);
+
+      if (error_should_draw_screen(&errorState, PROBLEM_WIFI_FAILED, settingUp)) {
+        String savedSsid = wm.getWiFiSSID(true);
+        // Watchdog back on for the refresh: a hung display must reset the
+        // device rather than drain the battery awake. (The screen is marked
+        // shown before drawing, so that reset leads to quiet retries.)
+        esp_task_wdt_add(NULL);
+        bool drawn = showErrorScreen(PROBLEM_WIFI_FAILED, savedSsid.c_str());
+        esp_task_wdt_delete(NULL);  // The portal blocks for minutes
+        if (drawn) {
+          Serial.println("Opening the setup network...");
+          wm.setConfigPortalTimeout(ERROR_RECOVERY_UI_WINDOW_S);
+          connected = wm.startConfigPortal(apName);
+          stopHttpsRedirect();
+        }
       }
+      if (!connected) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        enterDeepSleep(error_retry_delay(errorState.failures, PROBLEM_WIFI_FAILED));
+        return;
+      }
+      // Reconfigured through the portal; the error screen is on the panel
+      // and its fingerprint was cleared, so the calendar redraws below.
+      Serial.println("WiFi reconfigured through the setup network");
     }
   } else {
     Serial.println("No config found, starting setup portal...");
@@ -326,10 +363,16 @@ void setup() {
   esp_task_wdt_add(NULL);
 
   if (!connected) {
-    Serial.println("WiFi connection failed!");
-    handleConnectionFailure();
+    // The setup portal timed out (first-time setup, or BOOT held). The setup
+    // screen is still on the panel and says what to do; try again later.
+    Serial.println("Setup portal closed without a WiFi connection");
+    display_sleep();
+    enterDeepSleep(300);
     return;
   }
+
+  // The setup page may just have changed the HA address
+  settingUp = !config.configured;
 
   esp_task_wdt_reset();
   markStage(STAGE_WIFI_CONNECTED);
@@ -352,9 +395,6 @@ void setup() {
   // handled by one policy (error_policy.h): failBoot() decides the retry
   // delay and whether to draw an error screen.
 
-  // A device that has never been fully configured has someone standing at
-  // it, so its screens appear at the first failure rather than the fifth.
-  const bool settingUp = !config.configured;
   Problem problem = PROBLEM_NONE;
 
   // Step 1: Discover HA and announce (or use saved config)
@@ -368,19 +408,25 @@ void setup() {
     problem = discoverAndAnnounce(&haFound);
 
     if (!haFound) {
-      // First-time setup with no HA on the network: ask for its address
-      // with a form on our WiFi IP.
-      if (!promptForHaUrl()) {
+      // First-time setup with no HA on the network and no address to retry.
+      // Ask for one with a form on our WiFi IP — once: later boots keep
+      // looking for HA quietly, backing off, with that screen left up.
+      error_state_record_failure(&errorState, PROBLEM_HA_NO_ANSWER);
+      bool submitted = false;
+      if (errorState.shown_problem != PROBLEM_HA_NO_ANSWER) {
+        error_state_mark_shown(&errorState, PROBLEM_HA_NO_ANSWER);
+        submitted = promptForHaUrl();
         display_sleep();
-        enterDeepSleep(300);
+      }
+      if (!submitted) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        enterDeepSleep(error_retry_delay(errorState.failures, PROBLEM_HA_NO_ANSWER));
         return;
       }
+      // An address was entered: it is a fresh start
+      error_state_record_success(&errorState);
       problem = discoverAndAnnounce(&haFound);
-      if (!haFound) {
-        display_sleep();
-        enterDeepSleep(300);
-        return;
-      }
     }
   }
 
@@ -908,15 +954,6 @@ void saveParamsCallback() {
 }
 
 /**
- * Handle WiFi connection failure
- */
-void handleConnectionFailure() {
-  display_show_error("WiFi connection failed");
-  display_sleep();
-  enterDeepSleep(300);
-}
-
-/**
  * This boot failed. The one exit for every failure: count it, draw the
  * problem's error screen if the policy says it is due, and sleep for the
  * policy's retry delay. Does not return to the caller's flow (deep sleep).
@@ -931,7 +968,7 @@ void failBoot(Problem problem, bool settingUp) {
                 error_problem_name(problem), (unsigned long)errorState.failures);
 
   if (error_should_draw_screen(&errorState, problem, settingUp)) {
-    showErrorScreen(problem);
+    showErrorScreen(problem);  // If it can't be drawn, a later boot retries
   }
 
   WiFi.disconnect(true);
@@ -942,11 +979,15 @@ void failBoot(Problem problem, bool settingUp) {
 
 /**
  * Draw the error screen for a problem, and where the fix is to change the
- * Home Assistant address, serve the form for it.
+ * Home Assistant address, serve the form for it. Returns false if nothing
+ * could be drawn.
+ *
+ * @param wifiSsid  Network name to show; defaults to the connected one
+ *                  (pass the saved name when the connection itself failed).
  */
-void showErrorScreen(Problem problem) {
+bool showErrorScreen(Problem problem, const char* wifiSsid) {
   // Gather what the screen says while WiFi is still up
-  String ssid = WiFi.SSID();
+  String ssid = wifiSsid ? String(wifiSsid) : WiFi.SSID();
   String ip = WiFi.localIP().toString();
 
   ErrorContext ctx = {};
@@ -986,7 +1027,7 @@ void showErrorScreen(Problem problem) {
   if (!display_show_error_screen(&screen)) {
     // Nothing was drawn: let a later boot try again
     error_state_mark_shown(&errorState, PROBLEM_NONE);
-    return;
+    return false;
   }
   display_sleep();
   esp_task_wdt_reset();
@@ -1000,6 +1041,7 @@ void showErrorScreen(Problem problem) {
       ESP.restart();
     }
   }
+  return true;
 }
 
 /**
