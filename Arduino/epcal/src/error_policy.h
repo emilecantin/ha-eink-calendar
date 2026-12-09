@@ -37,6 +37,10 @@
 // failure is treated as transient: HA restarting, a WiFi blip.
 #define ERROR_RECOVERY_THRESHOLD 2
 
+// While awaiting setup, polls stay quick for this many attempts (about half
+// an hour): someone is adding the device in HA and expects the calendar soon.
+#define ERROR_SETUP_QUICK_POLLS 30
+
 // How long the manual recovery UI (setup portal, HA address form) stays up
 // after its error screen is drawn. The device is awake for all of it.
 #define ERROR_RECOVERY_UI_WINDOW_S 600
@@ -248,8 +252,16 @@ inline void error_state_mark_shown(ErrorState* state, Problem problem) {
  * Quick retries until the screen is shown, so a restarting HA or a WiFi blip
  * is over within minutes; then slower, because each retry costs a WiFi
  * connect; capped at 15 minutes so recovery is never far behind the fix.
+ *
+ * Awaiting setup is the exception: there the user is acting in HA right now,
+ * so polls stay at a minute for ERROR_SETUP_QUICK_POLLS attempts before
+ * joining the normal back-off (a device nobody comes back to must not poll
+ * every minute forever).
  */
-inline uint32_t error_retry_delay(uint32_t failures) {
+inline uint32_t error_retry_delay(uint32_t failures, Problem problem = PROBLEM_NONE) {
+  if (problem == PROBLEM_AWAITING_SETUP && failures < ERROR_SETUP_QUICK_POLLS) {
+    return 60;
+  }
   if (failures < ERROR_SCREEN_THRESHOLD) return 60;
   if (failures < ERROR_SCREEN_THRESHOLD + 3) return 300;
   return 900;
@@ -275,10 +287,16 @@ inline RecoveryStep error_recovery_step(const ErrorState* state, Problem problem
  * Whether to draw this problem's error screen now: past the threshold, and
  * not already showing it. A different problem redraws, because the advice
  * on screen would otherwise be wrong.
+ *
+ * @param setting_up  The device has never been fully configured. Someone is
+ *                    standing at it, so the screen appears at the first
+ *                    failure instead of after ERROR_SCREEN_THRESHOLD.
  */
-inline bool error_should_draw_screen(const ErrorState* state, Problem problem) {
+inline bool error_should_draw_screen(const ErrorState* state, Problem problem,
+                                     bool setting_up = false) {
+  const uint32_t threshold = setting_up ? 1 : ERROR_SCREEN_THRESHOLD;
   return problem != PROBLEM_NONE &&
-         state->failures >= ERROR_SCREEN_THRESHOLD &&
+         state->failures >= threshold &&
          state->shown_problem != problem;
 }
 

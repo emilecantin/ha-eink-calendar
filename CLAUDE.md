@@ -10,8 +10,8 @@ epcal/
 │   │   ├── config.*            # NVS storage for HA URL, entry ID, endpoints
 │   │   ├── diagnostics.h       # Boot stage markers + reset reason names
 │   │   ├── display.*           # E-paper display driver
-│   │   ├── error_policy.h      # Failure classification + retry/recovery policy (pure, natively tested; NOT yet wired into the firmware)
-│   │   ├── error_screen.h      # Full-screen error text builder, drawn by display_show_error_screen() (pure, natively tested; NOT yet called by the firmware)
+│   │   ├── error_policy.h      # Failure classification + retry/recovery policy (pure, natively tested; carried out by failBoot() in epcal.ino)
+│   │   ├── error_screen.h      # Full-screen error text builder, drawn by display_show_error_screen() (pure, natively tested)
 │   │   └── http_client.*       # HTTP client with announce + ETag support
 │   └── platformio.ini          # Build config
 ├── custom_components/eink_calendar/  # Home Assistant custom component
@@ -180,19 +180,66 @@ make monitor
 1. WiFi connect (WiFiManager with "EinkCal-Setup" AP)
 2. mDNS discovery for `_home-assistant._tcp`
 3. POST `/api/eink_calendar/announce` with MAC/name/firmware (re-announces every boot, even if already configured, to check for OTA)
-4. If "pending" → show "Waiting for HA" on display, sleep 30s, retry
+4. If "pending" → problem `awaiting_setup`: error screen with setup instructions, poll every 60s (see "Error policy" below)
 5. If "configured" → store entry_id + endpoints
 6. If OTA available → download and flash firmware via `http_ota_update()`, reboot (streaming 4KB buffer with watchdog management and stall detection). OTA has a retry limit of 3 attempts tracked in RTC memory to prevent crash loops.
 7. ETag check (sends `X-Firmware-Version` + boot diagnostics headers) + fetch bitmaps if changed
 8. Download bitmap chunks to LittleFS, then init display and stream from LittleFS to SPI
 9. Deep sleep for the interval HA commanded on this check-in (RTC memory), falling back to the NVS baseline
 
+Any failure in steps 3-8 leaves through `failBoot()` instead, which sleeps for the
+error policy's retry delay.
+
+### Error policy
+
+Every failure after WiFi connects is named as a `Problem` and leaves through one exit,
+`failBoot()` in `epcal.ino`. The rules live in `error_policy.h`, the screen text in
+`error_screen.h` — both pure and natively tested (`make test-esp`).
+
+| Layer | Problems |
+|---|---|
+| Home Assistant (HA can't be reached) | `ha_name_not_found`, `ha_no_answer`, `ha_tls_rejected`, `ha_wrong_address` |
+| Integration (HA answers, not usefully) | `not_installed`, `awaiting_setup`, `device_unknown`, `ha_error`, `bad_reply`, `download_failed` |
+| Network | `wifi_failed` — defined, but **not wired yet**: a WiFi failure still takes the old `handleConnectionFailure()` path (message + 5 min sleep) |
+
+| Consecutive failed boots | What happens |
+|---|---|
+| 1 | Silent; the calendar stays on the panel. Retry in 60s |
+| 2+ | Automatic recovery, still silent; if it helps, the update is retried in the same boot. HA-layer problems → mDNS rediscovery (a new address is adopted only if that HA already has this device configured). `device_unknown` / `not_installed` → re-announce |
+| 5 | Full-screen error, drawn once per problem (a different problem redraws). Retry delay becomes 5 min |
+| 8+ | Retry every 15 min (the cap) |
+| first success | Counter and shown-screen marker cleared; the calendar comes back |
+
+- **State** — `errorState` (`failures`, `shown_problem`) is `RTC_NOINIT`, not `RTC_DATA`:
+  it survives brownout and watchdog resets as well as deep sleep, so a reset during the
+  37s error-screen refresh doesn't restart the fast retries. A magic word guards the
+  uninitialised memory; a power-on reset clears it (reconnecting power = "try again now").
+  The screen is marked shown *before* it is drawn, for the same reason.
+- **Calendar comes back** — drawing an error screen clears the stored ETag
+  (`cache_clear()`), so the first successful check-in can't answer 304 and leave the
+  error on the panel.
+- **Setting up** — while HA has never accepted the device at the current address
+  (`config.configured` false; also reset when a new HA URL is entered), the screen
+  appears at the **first** failure. `awaiting_setup` polls every 60s for 30 attempts,
+  then joins the back-off. `config_load()` loads the HA address even when `configured`
+  is false, so the next boot retries the same instance.
+- **HA address form** — when an HA-layer screen is drawn, the device stays awake and
+  serves the HA-URL form on its own IP for 10 minutes (QR code on the screen); a
+  submitted address restarts the device as a fresh setup.
+- **"Code:" line** — the problem name plus raw detail from `RequestFailure`
+  (`http_client.h`): whether DNS failed, the mbedTLS error, the start of HA's reply.
+- **Local faults** (memory allocation, filesystem) have no problem name and no screen,
+  but still count toward the back-off. The old ad-hoc "Download failed" and "Memory
+  allocation failed" screens are gone.
+
 ### Debugging a reboot loop (`rapid_checkin`)
 
 `rapid_checkin` is not a firmware state — it's a **derived HA status** meaning the median
 check-in interval is under half the interval HA **last commanded** (not the configured
 option — see "Dynamic refresh interval" below). It's always a symptom of the ESP32
-rebooting on one of its short-sleep paths (30s announce poll, 60s update retry).
+rebooting faster than commanded: either an unexpected reset mid-boot, or `failBoot()`'s
+retries (60s for the first four consecutive failures, then 5 min, then 15 min — see
+"Error policy" above; `awaiting_setup` stays at 60s for 30 polls).
 
 The hard part is the window after `updateCalendar()` shuts down WiFi for the display
 refresh: the device physically cannot report errors there. Two mechanisms cover it:
@@ -223,13 +270,15 @@ relationship between them is diagnostic:
   persists the new ETag, which means `display_refresh()` isn't completing.
   Detected by `is_fingerprint_stuck()` in `device_diagnostics.py`.
 - **Fingerprint advancing** → refreshes are completing; look elsewhere.
-- **`device_etag` is `(none)`** → no stored ETag at all (fresh install, cache cleared, or
-  NVS writes failing). Recorded explicitly so it can't be mistaken for "unchanged".
+- **`device_etag` is `(none)`** → no stored ETag at all (fresh install, cache cleared,
+  an error screen was drawn, or NVS writes failing). Recorded explicitly so it can't be
+  mistaken for "unchanged".
 - **`display_valid: false`** → the device has *never* completed a refresh, which
   separates "never worked" from "worked once, broke later".
 
-Note `cache.etag` is set from **chunk 0's** ETag during download, not from the check
-response, and is only persisted by `cache_save()` after a successful refresh.
+Note `cache.etag` is set from **chunk 0's** ETag once all four chunks have downloaded,
+not from the check response, and is only persisted by `cache_save()` after a successful
+refresh.
 
 | `reset_reason` | `last_stage` | Meaning |
 |---|---|---|

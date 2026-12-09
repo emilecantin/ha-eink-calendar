@@ -13,12 +13,15 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <esp_task_wdt.h>
+#include <esp_mac.h>
 #include <LittleFS.h>
 #include "config.h"
 #include "http_client.h"
 #include "display.h"
 #include "url_validation.h"
 #include "diagnostics.h"
+#include "error_policy.h"
+#include "error_screen.h"
 
 // Watchdog timeout in seconds - if the ESP32 hangs longer than this, it reboots
 #define WDT_TIMEOUT 120
@@ -79,6 +82,25 @@ RTC_DATA_ATTR uint32_t commandedSleepSeconds = 0;
 RTC_DATA_ATTR char pendingError[32] = "";
 RTC_DATA_ATTR char pendingErrorDetails[64] = "";
 
+// Failure state for the error policy (see error_policy.h): consecutive failed
+// boots and which error screen, if any, is on the panel.
+//
+// RTC_NOINIT rather than RTC_DATA: the bootloader re-initialises RTC_DATA
+// variables on every reset that isn't a deep-sleep wake, so a brownout or
+// watchdog reset *during the error-screen refresh* would forget the screen
+// was attempted and restart the fast retries — on exactly the tired battery
+// that caused it. NOINIT memory is never initialised; error_state_validate()
+// checks its magic word in setup() and resets it on power-on.
+RTC_NOINIT_ATTR ErrorState errorState;
+
+// Details of this boot's failed request, for the error screen's "Code:" line.
+// Not RTC: only meaningful until this boot goes back to sleep.
+int failureHttpCode = 0;
+RequestFailure failureDetail = {};
+
+// Name of the WiFi setup access point (also shown on error screens)
+static const char* const SETUP_AP_NAME = "EinkCal-Setup";
+
 // Diagnostics for this boot, assembled in setup() and sent on every check-in
 DeviceDiagnostics diagnostics;
 
@@ -88,12 +110,18 @@ WiFiServer httpsRedirectServer(443);
 // Forward declarations
 void saveParamsCallback();
 void handleConnectionFailure();
-bool updateCalendar();
+bool updateCalendar(Problem* problem);
+Problem noteRequestFailure(RequestKind kind, int httpCode, const RequestFailure& failure);
+Problem announceTo(const char* ha_url, bool adopt);
+bool attemptRecovery(Problem* problem);
+bool rediscoverHomeAssistant();
+void failBoot(Problem problem, bool settingUp);
+void showErrorScreen(Problem problem);
+bool serveHaUrlForm(unsigned long timeoutMs);
 void enterDeepSleep(uint32_t seconds);
 uint32_t effectiveSleepSeconds(uint32_t commanded, uint32_t fallback);
 bool isSetupButtonHeld();
-bool tryAnnounce(const char* ha_url);
-bool discoverAndAnnounce();
+Problem discoverAndAnnounce(bool* haFound);
 bool promptForHaUrl();
 void startHttpsRedirect();
 void stopHttpsRedirect();
@@ -126,6 +154,9 @@ void setup() {
   currentStage = STAGE_BOOT;
 
   esp_reset_reason_t resetReason = esp_reset_reason();
+
+  // Error state lives in uninitialised RTC memory (see its declaration)
+  error_state_validate(&errorState, resetReason == ESP_RST_POWERON);
   diagnostics.reset_reason = diag_reset_reason_name(resetReason);
   diagnostics.last_stage = diag_stage_name(prevBootStage);
   diagnostics.boot_count = (uint32_t)bootCount;
@@ -162,7 +193,7 @@ void setup() {
                 cache.display_valid ? "yes" : "no");
 
   Serial.printf("Config loaded: %s\n", hasConfig ? "yes" : "no");
-  if (hasConfig) {
+  if (hasConfig || strlen(config.ha_url) > 0) {
     Serial.printf("HA URL: %s\n", config.ha_url);
     Serial.printf("Entry ID: %s\n", config.entry_id);
     Serial.printf("Refresh interval: %d seconds\n", config.refresh_interval);
@@ -241,7 +272,7 @@ void setup() {
   });
 
   // Pre-populate custom parameters with current values
-  if (hasConfig && strlen(config.ha_url) > 0) {
+  if (strlen(config.ha_url) > 0) {
     custom_ha_url.setValue(config.ha_url, 128);
   }
   uint32_t refresh_minutes = hasConfig ? (config.refresh_interval / 60) : 15;
@@ -256,7 +287,7 @@ void setup() {
   wm.setSaveParamsCallback(saveParamsCallback);
 
   // AP name and config URL for QR codes
-  const char* apName = "EinkCal-Setup";
+  const char* apName = SETUP_AP_NAME;
   const char* configUrl = "http://192.168.4.1";
 
   // Suspend watchdog during WiFi connect (can block for minutes)
@@ -317,6 +348,15 @@ void setup() {
     Serial.println("mDNS failed to start");
   }
 
+  // From here on, every way this boot can fail is named as a Problem and
+  // handled by one policy (error_policy.h): failBoot() decides the retry
+  // delay and whether to draw an error screen.
+
+  // A device that has never been fully configured has someone standing at
+  // it, so its screens appear at the first failure rather than the fifth.
+  const bool settingUp = !config.configured;
+  Problem problem = PROBLEM_NONE;
+
   // Step 1: Discover HA and announce (or use saved config)
   // Re-announce if missing the error endpoint (added in firmware 1.1.4)
   if (hasEndpoints && endpoints.error[0] == '\0') {
@@ -324,38 +364,45 @@ void setup() {
     hasEndpoints = false;
   }
   if (!config.discovered || !hasEndpoints) {
-    if (!discoverAndAnnounce()) {
-      if (config.ha_url[0] != '\0') {
-        // We found HA but aren't configured yet (pending or not installed) — poll
-        display_sleep();
-        enterDeepSleep(30);
-        return;
-      }
+    bool haFound = true;
+    problem = discoverAndAnnounce(&haFound);
 
-      // No HA found — show config screen and serve a form on our WiFi IP
+    if (!haFound) {
+      // First-time setup with no HA on the network: ask for its address
+      // with a form on our WiFi IP.
       if (!promptForHaUrl()) {
         display_sleep();
         enterDeepSleep(300);
         return;
       }
-
-      // User entered a URL — try announcing to it
-      if (!discoverAndAnnounce()) {
+      problem = discoverAndAnnounce(&haFound);
+      if (!haFound) {
         display_sleep();
-        enterDeepSleep(config.ha_url[0] != '\0' ? 30 : 300);
+        enterDeepSleep(300);
         return;
       }
     }
   }
-  markStage(STAGE_ANNOUNCED);
 
   // Step 2: Check for calendar updates and refresh display
-  if (!updateCalendar()) {
-    // Download failed — retry in 60 seconds instead of full interval
-    Serial.println("Calendar update failed, retrying in 60s");
-    enterDeepSleep(60);
+  if (problem == PROBLEM_NONE) {
+    markStage(STAGE_ANNOUNCED);
+    if (!updateCalendar(&problem) && problem == PROBLEM_NONE) {
+      // A local fault (memory, filesystem): nothing the user can act on and
+      // no screen for it, but it still counts toward the retry back-off.
+      failBoot(PROBLEM_NONE, settingUp);
+      return;
+    }
+  }
+
+  // Step 3: Before giving up on this boot, try the automatic recovery the
+  // policy prescribes (find HA again, or announce again).
+  if (problem != PROBLEM_NONE && !attemptRecovery(&problem)) {
+    failBoot(problem, settingUp);
     return;
   }
+
+  error_state_record_success(&errorState);
 
   // Disconnect WiFi to save power
   WiFi.disconnect(true);
@@ -373,8 +420,11 @@ void loop() {
  * Get device MAC address as a string (AA:BB:CC:DD:EE:FF)
  */
 String getDeviceMac() {
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
+  // Read from efuse rather than WiFi.macAddress(): that only works once the
+  // WiFi driver is up, and before then leaves the buffer untouched — the boot
+  // banner used to print stack garbage in the leading bytes.
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
   char macStr[18];
   snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -391,11 +441,27 @@ String getDeviceName() {
 }
 
 /**
- * Try announcing to a single HA instance.
- * Returns true if device is fully configured, false otherwise.
- * Sets config.discovered = true and saves on pending (so we retry the same URL).
+ * Remember the details of a failed request (for the error screen's "Code:"
+ * line) and name the problem behind it.
  */
-bool tryAnnounce(const char* ha_url) {
+Problem noteRequestFailure(RequestKind kind, int httpCode, const RequestFailure& failure) {
+  failureHttpCode = httpCode;
+  failureDetail = failure;
+  return error_classify_request(kind, failure.dns_failed, httpCode, failure.tls_error);
+}
+
+/**
+ * Announce this device to one Home Assistant instance.
+ *
+ * Returns PROBLEM_NONE when HA has the device configured — its address,
+ * entry id and endpoints are then saved. Otherwise returns the problem.
+ *
+ * @param adopt  Keep this address even though the device isn't configured
+ *               there yet (so the next boots poll the same instance). False
+ *               when merely probing an instance found on the network: the
+ *               stored address is only replaced by an HA that knows us.
+ */
+Problem announceTo(const char* ha_url, bool adopt) {
   String mac = getDeviceMac();
   String name = getDeviceName();
 
@@ -423,51 +489,56 @@ bool tryAnnounce(const char* ha_url) {
     }
 
     Serial.println("Device configured in Home Assistant!");
-    return true;
+    return PROBLEM_NONE;
   }
 
+  Problem problem;
   if (resp.status == ANNOUNCE_PENDING) {
-    // Save this URL so we keep polling the same instance
-    strncpy(config.ha_url, ha_url, sizeof(config.ha_url) - 1);
-    config.ha_url[sizeof(config.ha_url) - 1] = '\0';
-    config_save(&config);
-
-    display_show_message("Waiting for Home Assistant", "Configure in Settings > Devices");
     Serial.println("Waiting for user to configure device in HA...");
-    return false;
+    failureHttpCode = resp.http_code;
+    failureDetail = {};
+    problem = PROBLEM_AWAITING_SETUP;
+  } else {
+    // ANNOUNCE_NOT_INSTALLED (404) and ANNOUNCE_ERROR both classify by status
+    problem = noteRequestFailure(REQUEST_ANNOUNCE, resp.http_code, resp.failure);
+    Serial.printf("Announce failed (HTTP %d): %s\n", resp.http_code,
+                  error_problem_name(problem));
   }
 
-  if (resp.status == ANNOUNCE_NOT_INSTALLED) {
-    // HA is there but the integration isn't installed yet — save URL, ask user to install
+  // HA answered here but doesn't have us (yet): keep polling this instance,
+  // through the announce path, until it does.
+  if (adopt && error_layer(problem) == LAYER_INTEGRATION) {
     strncpy(config.ha_url, ha_url, sizeof(config.ha_url) - 1);
     config.ha_url[sizeof(config.ha_url) - 1] = '\0';
+    config.discovered = false;
     config_save(&config);
-
-    display_show_install_screen("https://github.com/emilecantin/ha-eink-calendar");
-    Serial.println("HA found but integration not installed");
-    return false;
   }
-
-  // Error — don't save, try next instance
-  Serial.printf("Announce failed (HTTP %d)\n", resp.http_code);
-  return false;
+  return problem;
 }
 
 /**
- * Discover Home Assistant via mDNS and announce to each instance.
- * If ha_url is already set (override or previous discovery), announce to that directly.
- * Returns true if device is fully configured.
+ * Base URL of the i-th Home Assistant instance from the last mDNS query.
  */
-bool discoverAndAnnounce() {
-  // If we already have a URL (override or previously discovered), try it directly
-  if (strlen(config.ha_url) > 0) {
-    return tryAnnounce(config.ha_url);
+String mdnsInstanceUrl(int i) {
+  // Prefer base_url from TXT record (respects user's configured hostname/HTTPS)
+  String baseUrl = MDNS.txt(i, "base_url");
+  if (baseUrl.length() == 0) {
+    baseUrl = MDNS.txt(i, "internal_url");
   }
+  if (baseUrl.length() > 0) {
+    if (baseUrl.endsWith("/")) baseUrl.remove(baseUrl.length() - 1);
+    return baseUrl;
+  }
+  // Fallback to IP + port
+  return "http://" + MDNS.address(i).toString() + ":" + String(MDNS.port(i));
+}
 
-  Serial.println("Discovering Home Assistant via mDNS...");
-
-  // Retry mDNS discovery up to 3 times — the first query can fail if the
-  // network stack hasn't fully settled after WiFi connect.
+/**
+ * Query mDNS for Home Assistant instances. Returns how many were found.
+ * Retries up to 3 times — the first query can fail if the network stack
+ * hasn't fully settled after WiFi connect.
+ */
+int queryHomeAssistantInstances() {
   int n = 0;
   for (int attempt = 1; attempt <= 3; attempt++) {
     n = MDNS.queryService("home-assistant", "tcp");
@@ -475,66 +546,151 @@ bool discoverAndAnnounce() {
     Serial.printf("mDNS attempt %d/3: no results, retrying in 1s...\n", attempt);
     delay(1000);
   }
+  return n;
+}
+
+/**
+ * Announce to the stored Home Assistant address, or — on first setup, when
+ * there is none — to each instance discovered via mDNS.
+ *
+ * Returns PROBLEM_NONE once configured, otherwise the problem. *haFound is
+ * set false only when there is no address and mDNS found nothing to try.
+ */
+Problem discoverAndAnnounce(bool* haFound) {
+  *haFound = true;
+
+  // If we already have a URL (override or previously discovered), try it directly
+  if (strlen(config.ha_url) > 0) {
+    return announceTo(config.ha_url, true);
+  }
+
+  Serial.println("Discovering Home Assistant via mDNS...");
+  int n = queryHomeAssistantInstances();
   if (n == 0) {
     Serial.println("No Home Assistant found via mDNS after 3 attempts");
-    return false;
+    *haFound = false;
+    return PROBLEM_HA_NO_ANSWER;
   }
 
   Serial.printf("Found %d Home Assistant instance(s)\n", n);
 
-  // Try announcing to each discovered instance
+  Problem problem = PROBLEM_HA_NO_ANSWER;
   for (int i = 0; i < n; i++) {
-    char url[128];
-
-    // Prefer base_url from TXT record (respects user's configured hostname/HTTPS)
-    String baseUrl = MDNS.txt(i, "base_url");
-    if (baseUrl.length() == 0) {
-      baseUrl = MDNS.txt(i, "internal_url");
+    String url = mdnsInstanceUrl(i);
+    if (!validateHaUrl(url.c_str())) {
+      continue;
     }
+    Serial.printf("Trying instance %d: %s\n", i + 1, url.c_str());
 
-    if (baseUrl.length() > 0) {
-      // Remove trailing slash if present
-      if (baseUrl.endsWith("/")) baseUrl.remove(baseUrl.length() - 1);
-      strncpy(url, baseUrl.c_str(), sizeof(url) - 1);
-      url[sizeof(url) - 1] = '\0';
-    } else {
-      // Fallback to IP + port
-      snprintf(url, sizeof(url), "http://%s:%d",
-               MDNS.address(i).toString().c_str(), MDNS.port(i));
-    }
-
-    Serial.printf("Trying instance %d: %s\n", i + 1, url);
-
-    if (tryAnnounce(url)) {
-  
-      return true;
-    }
-
-    // If announce returned pending, we've already saved this URL and shown
-    // the waiting message — stop trying others
-    if (strlen(config.ha_url) > 0) {
-  
-      return false;
+    problem = announceTo(url.c_str(), true);
+    // Configured, or adopted while it waits for the user: stop trying others
+    if (problem == PROBLEM_NONE || strlen(config.ha_url) > 0) {
+      return problem;
     }
   }
 
-  // mDNS stays running so HA can discover us
+  // Instances were found but none answered usefully. Without an address to
+  // retry there is nothing to show an error about: treat it as not found,
+  // which leads to the address form.
+  *haFound = false;
+  return problem;
+}
+
+/**
+ * Home Assistant stopped answering at the stored address: look for it again
+ * on the network. Switches to a different address only if the instance
+ * there already has this device configured — never to an unknown HA.
+ *
+ * Returns true if a new address was adopted.
+ */
+bool rediscoverHomeAssistant() {
+  Serial.println("Looking for Home Assistant again via mDNS...");
+  int n = queryHomeAssistantInstances();
+  for (int i = 0; i < n; i++) {
+    String url = mdnsInstanceUrl(i);
+    if (!validateHaUrl(url.c_str()) || url == config.ha_url) {
+      continue;
+    }
+    esp_task_wdt_reset();  // Each probe can take a full connect timeout
+    Serial.printf("Found Home Assistant at a different address: %s\n", url.c_str());
+    if (announceTo(url.c_str(), false) == PROBLEM_NONE) {
+      Serial.println("It knows this device — switching to that address");
+      return true;
+    }
+  }
   return false;
 }
 
 /**
- * Serve a web form on the current WiFi IP so the user can enter the HA URL.
- * Displays a QR code pointing to the form. Blocks until submission or timeout.
- * Returns true if user submitted a URL (saved to config), false on timeout.
+ * Run the automatic recovery the policy prescribes for this problem, and if
+ * it changes anything, try the calendar update again in the same boot.
+ *
+ * Returns true if the boot ended up succeeding. Otherwise *problem is the
+ * problem to report, which may differ from the one passed in — including
+ * PROBLEM_NONE when the retry hit a local fault.
+ */
+bool attemptRecovery(Problem* problemInOut) {
+  const Problem problem = *problemInOut;
+  // The policy decides on the failure count *including* this boot's failure,
+  // which failBoot() hasn't recorded yet.
+  ErrorState upcoming = errorState;
+  error_state_record_failure(&upcoming, problem);
+
+  // Keep the original failure's details in case recovery doesn't help
+  const int originalHttpCode = failureHttpCode;
+  const RequestFailure originalDetail = failureDetail;
+
+  bool retry = false;
+  switch (error_recovery_step(&upcoming, problem)) {
+    case RECOVERY_REDISCOVER:
+      retry = rediscoverHomeAssistant();
+      break;
+    case RECOVERY_REANNOUNCE: {
+      Problem announced = announceTo(config.ha_url, true);
+      if (announced != PROBLEM_NONE) {
+        *problemInOut = announced;  // e.g. now awaiting setup: more precise
+        return false;
+      }
+      retry = true;
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (!retry) {
+    failureHttpCode = originalHttpCode;
+    failureDetail = originalDetail;
+    return false;
+  }
+
+  Serial.println("Recovery succeeded — retrying the calendar update");
+  return updateCalendar(problemInOut);
+}
+
+/**
+ * First-time setup when no Home Assistant was found: show a QR code pointing
+ * at this device and serve a form to enter the HA URL.
+ * Returns true if the user submitted a URL (saved to config), false on timeout.
  */
 bool promptForHaUrl() {
-  String ip = WiFi.localIP().toString();
-  String formUrl = "http://" + ip;
-
-  Serial.printf("Starting HA URL config server at %s\n", formUrl.c_str());
+  String formUrl = "http://" + WiFi.localIP().toString();
 
   // Show QR code on display pointing to our IP
   display_show_ha_config_screen(formUrl.c_str());
+
+  return serveHaUrlForm(300000);
+}
+
+/**
+ * Serve a web form on the current WiFi IP so the user can enter the HA URL.
+ * Blocks until submission or timeout; the caller is responsible for having
+ * put the address on the panel.
+ * Returns true if the user submitted a URL (saved to config), false on timeout.
+ */
+bool serveHaUrlForm(unsigned long timeoutMs) {
+  Serial.printf("Starting HA URL config server at http://%s\n",
+                WiFi.localIP().toString().c_str());
 
   WebServer server(80);
   volatile bool submitted = false;
@@ -553,7 +709,7 @@ bool promptForHaUrl() {
       ".error{color:#d32f2f;font-size:0.9em;margin:4px 0;display:none}"
       "</style></head><body>"
       "<h1>E-Ink Calendar Setup</h1>"
-      "<p>Home Assistant was not found automatically on your network.</p>"
+      "<p>This display could not reach Home Assistant.</p>"
       "<p>Enter your Home Assistant URL below:</p>"
       "<form method='POST' action='/save' onsubmit='return check()'>"
       "<input type='url' id='ha_url' name='ha_url' placeholder='http://homeassistant.local:8123' "
@@ -602,6 +758,9 @@ bool promptForHaUrl() {
     strncpy(config.ha_url, url.c_str(), sizeof(config.ha_url) - 1);
     config.ha_url[sizeof(config.ha_url) - 1] = '\0';
     config.discovered = false;
+    // A new address is a fresh setup: someone is at the device, so if it
+    // doesn't work either, say so at the first failure (see settingUp).
+    config.configured = false;
     config_save(&config);
     cache_clear();
 
@@ -626,9 +785,9 @@ bool promptForHaUrl() {
   // Disable watchdog — we're waiting for user interaction
   esp_task_wdt_delete(NULL);
 
-  // Wait for submission or timeout (5 minutes)
+  // Wait for submission or timeout
   unsigned long start = millis();
-  while (!submitted && (millis() - start < 300000)) {
+  while (!submitted && (millis() - start < timeoutMs)) {
     server.handleClient();
     delay(10);
   }
@@ -735,8 +894,10 @@ void saveParamsCallback() {
     config.refresh_interval = DEFAULT_REFRESH_INTERVAL;
   }
 
-  // Reset discovery state so we re-announce
+  // Reset discovery state so we re-announce. A changed address is a fresh
+  // setup: if it doesn't work, say so at the first failure (see settingUp).
   config.discovered = false;
+  config.configured = false;
 
   // Save to NVS
   config_save(&config);
@@ -756,10 +917,100 @@ void handleConnectionFailure() {
 }
 
 /**
+ * This boot failed. The one exit for every failure: count it, draw the
+ * problem's error screen if the policy says it is due, and sleep for the
+ * policy's retry delay. Does not return to the caller's flow (deep sleep).
+ *
+ * @param problem     What failed, or PROBLEM_NONE for a local fault with no
+ *                    screen of its own (it still backs off the retries).
+ * @param settingUp   The device has never been fully configured.
+ */
+void failBoot(Problem problem, bool settingUp) {
+  error_state_record_failure(&errorState, problem);
+  Serial.printf("Boot failed: %s (consecutive failures: %lu)\n",
+                error_problem_name(problem), (unsigned long)errorState.failures);
+
+  if (error_should_draw_screen(&errorState, problem, settingUp)) {
+    showErrorScreen(problem);
+  }
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  enterDeepSleep(error_retry_delay(errorState.failures, problem));
+}
+
+/**
+ * Draw the error screen for a problem, and where the fix is to change the
+ * Home Assistant address, serve the form for it.
+ */
+void showErrorScreen(Problem problem) {
+  // Gather what the screen says while WiFi is still up
+  String ssid = WiFi.SSID();
+  String ip = WiFi.localIP().toString();
+
+  ErrorContext ctx = {};
+  ctx.problem = problem;
+  ctx.http_code = failureHttpCode;
+  ctx.tls_error = failureDetail.tls_error;
+  ctx.reply_text = failureDetail.reply_text;
+  ctx.wifi_ssid = ssid.c_str();
+  ctx.device_ip = ip.c_str();
+  ctx.ha_url = config.ha_url;
+  ctx.setup_ap_name = SETUP_AP_NAME;
+
+  // Static: ~1 KB, too much for the stack next to the TLS buffers
+  static ErrorScreen screen;
+  error_screen_build(&ctx, &screen);
+  Serial.printf("Showing error screen: %s / %s\n", screen.title, screen.code);
+
+  // The calendar is about to be overwritten: forget its fingerprint, so the
+  // first successful check-in redraws it instead of answering "unchanged".
+  cache_clear();
+  cache.etag[0] = '\0';
+  cache.display_valid = false;
+
+  // Mark it shown *before* drawing. The 37 s refresh is the likeliest moment
+  // for a weak battery to brown out; if it does, the next boot must not try
+  // to draw again (errorState survives that reset — see its declaration).
+  error_state_mark_shown(&errorState, problem);
+
+  const bool serveForm = error_recovery_ui(problem) == RECOVERY_UI_HA_URL_FORM;
+  if (!serveForm) {
+    // Radio off for the refresh, as for the calendar itself
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+
+  esp_task_wdt_reset();
+  if (!display_show_error_screen(&screen)) {
+    // Nothing was drawn: let a later boot try again
+    error_state_mark_shown(&errorState, PROBLEM_NONE);
+    return;
+  }
+  display_sleep();
+  esp_task_wdt_reset();
+
+  if (serveForm) {
+    // The screen's QR code points at this form for the next ten minutes
+    if (serveHaUrlForm(ERROR_RECOVERY_UI_WINDOW_S * 1000UL)) {
+      // New address saved: start over with it, as a fresh setup
+      error_state_record_success(&errorState);
+      delay(500);
+      ESP.restart();
+    }
+  }
+}
+
+/**
  * Check server for updates and refresh display if needed.
  * Returns true on success (or no change), false on failure.
+ *
+ * On failure, *problem names what went wrong with Home Assistant or the
+ * integration; it stays PROBLEM_NONE for a local fault (memory, filesystem).
  */
-bool updateCalendar() {
+bool updateCalendar(Problem* problem) {
+  *problem = PROBLEM_NONE;
   Serial.println("Checking for calendar updates...");
   Serial.printf("HA URL: %s\n", config.ha_url);
 
@@ -790,11 +1041,17 @@ bool updateCalendar() {
   }
 
   if (checkResponse.result == FETCH_ERROR) {
-    Serial.printf("Check failed with HTTP %d\n", checkResponse.http_code);
-    char details[64];
-    snprintf(details, sizeof(details), "HTTP %d", checkResponse.http_code);
-    http_report_error(config.ha_url, endpoints.error, mac.c_str(),
-                      "check_failed", details);
+    *problem = noteRequestFailure(REQUEST_CHECK, checkResponse.http_code,
+                                  checkResponse.failure);
+    Serial.printf("Check failed with HTTP %d: %s\n", checkResponse.http_code,
+                  error_problem_name(*problem));
+    // Only worth reporting to HA if HA is there to hear it
+    if (error_layer(*problem) == LAYER_INTEGRATION) {
+      char details[64];
+      snprintf(details, sizeof(details), "HTTP %d", checkResponse.http_code);
+      http_report_error(config.ha_url, endpoints.error, mac.c_str(),
+                        "check_failed", details);
+    }
     return false;
   }
 
@@ -836,8 +1093,6 @@ bool updateCalendar() {
     Serial.println("Failed to allocate chunk buffer!");
     http_report_error(config.ha_url, endpoints.error, mac.c_str(),
                       "memory_alloc_failed", "chunk buffer");
-    display_show_error("Memory allocation failed");
-    display_sleep();
     return false;
   }
 
@@ -853,6 +1108,10 @@ bool updateCalendar() {
   bool success = true;
   const char* failedEndpoint = NULL;
 
+  // The new fingerprint, kept aside until every chunk has arrived: a retry
+  // later in this boot must not present it for an image never downloaded.
+  char downloadedEtag[sizeof(cache.etag)] = "";
+
   const char* chunk_endpoints[] = {
     endpoints.black_top, endpoints.black_bottom,
     endpoints.red_top,   endpoints.red_bottom,
@@ -867,17 +1126,19 @@ bool updateCalendar() {
     FetchResponse resp = http_fetch_chunk(config.ha_url, chunk_endpoints[i],
                                           "", mac.c_str(), chunk_buffer, CHUNK_BUFFER_SIZE);
     if (resp.result != FETCH_OK) {
+      *problem = noteRequestFailure(REQUEST_DOWNLOAD, resp.http_code, resp.failure);
       success = false;
       failedEndpoint = chunk_endpoints[i];
       break;
     }
     if (i == 0 && resp.new_etag[0] != '\0') {
-      strncpy(cache.etag, resp.new_etag, sizeof(cache.etag) - 1);
-      cache.etag[sizeof(cache.etag) - 1] = '\0';
+      strncpy(downloadedEtag, resp.new_etag, sizeof(downloadedEtag) - 1);
+      downloadedEtag[sizeof(downloadedEtag) - 1] = '\0';
     }
     if (resp.bytes_read != CHUNK_BUFFER_SIZE) {
       Serial.printf("ERROR: chunk %s size mismatch: got %zu, expected %d\n",
                     chunk_endpoints[i], resp.bytes_read, CHUNK_BUFFER_SIZE);
+      *problem = noteRequestFailure(REQUEST_DOWNLOAD, resp.http_code, resp.failure);
       success = false;
       failedEndpoint = chunk_endpoints[i];
       break;
@@ -908,10 +1169,15 @@ bool updateCalendar() {
     http_report_error(config.ha_url, endpoints.error, mac.c_str(),
                       "download_failed", failedEndpoint);
     free(chunk_buffer);
+    chunk_buffer = NULL;
     LittleFS.end();
-    display_show_message("Download failed", "Retrying in 60 seconds...");
-    display_sleep();
+    // No redraw here: the calendar stays up and failBoot() decides whether
+    // this has gone on long enough to deserve an error screen.
     return false;
+  }
+
+  if (downloadedEtag[0] != '\0') {
+    strncpy(cache.etag, downloadedEtag, sizeof(cache.etag));
   }
 
   markStage(STAGE_DOWNLOADED);

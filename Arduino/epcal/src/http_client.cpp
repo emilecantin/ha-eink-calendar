@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 #include <Update.h>
 #include <esp_task_wdt.h>
+#include "url_validation.h"
 
 // Timeout for HTTP operations (ms)
 #define HTTP_TIMEOUT 15000
@@ -35,6 +36,66 @@ static void httpBegin(HTTPClient& http, const String& url) {
   http.setTimeout(HTTP_TIMEOUT);
 }
 
+/**
+ * mbedTLS error from the last failed HTTPS connect, or 0 if the failure was
+ * not in the TLS handshake.
+ *
+ * HTTPClient reports a rejected handshake and a refused TCP connection
+ * identically (-1), but they need different fixes. The secure client keeps
+ * the underlying code: -1 when the socket never connected, an mbedTLS code
+ * (e.g. -0x7280, "connection indicated an EOF") when the handshake failed.
+ */
+static int tlsHandshakeError() {
+  char unused[1];
+  int err = secureClient.lastError(unused, 0);
+  return err < -1 ? err : 0;
+}
+
+/**
+ * Whether the host in a URL fails to resolve. Only asked after a connection
+ * has already failed, so the success path pays nothing for it. An IP literal
+ * has nothing to look up and never "fails".
+ */
+static bool hostLookupFails(const String& url) {
+  char host[128];
+  if (!url_extract_host(url.c_str(), host, sizeof(host)) || host_is_ip_literal(host)) {
+    return false;
+  }
+  IPAddress resolved;
+  return WiFi.hostByName(host, resolved) != 1;
+}
+
+/**
+ * Record why a request failed, while the evidence is still at hand. Must be
+ * called before http.end() (it may read the reply body) and before any other
+ * request reuses the secure client (which overwrites its last error).
+ */
+static void captureFailure(HTTPClient& http, const String& url, int httpCode,
+                           RequestFailure* failure) {
+  if (httpCode == HTTPC_ERROR_CONNECTION_REFUSED) {
+    // The connection never came up: a rejected handshake, an unresolvable
+    // name, or simply nothing answering.
+    // Lookup first: a failed lookup returns before the TLS layer runs, which
+    // would leave an *earlier* request's handshake error in place.
+    failure->dns_failed = hostLookupFails(url);
+    if (!failure->dns_failed && url.startsWith("https://")) {
+      failure->tls_error = tlsHandshakeError();
+    }
+    return;
+  }
+  if (httpCode >= 300) {
+    // Keep the start of the error body: the integration says what's wrong
+    // ("Device not ready", "Unknown device", ...). Only with a known length,
+    // so a keep-alive connection can't stall the read.
+    int size = http.getSize();
+    if (size > 0) {
+      size_t want = min((size_t)size, sizeof(failure->reply_text) - 1);
+      size_t got = http.getStream().readBytes(failure->reply_text, want);
+      failure->reply_text[got] = '\0';
+    }
+  }
+}
+
 AnnounceResponse http_announce(const char* ha_url, const char* mac,
                                const char* name, const char* fw_version) {
   AnnounceResponse response = {};
@@ -61,12 +122,14 @@ AnnounceResponse http_announce(const char* ha_url, const char* mac,
   if (httpCode == 404) {
     Serial.println("Announce endpoint not found (integration not installed?)");
     response.status = ANNOUNCE_NOT_INSTALLED;
+    captureFailure(http, url, httpCode, &response.failure);
     http.end();
     return response;
   }
 
   if (httpCode != 200) {
     Serial.printf("Announce failed, HTTP %d\n", httpCode);
+    captureFailure(http, url, httpCode, &response.failure);
     http.end();
     return response;
   }
@@ -191,6 +254,7 @@ FetchResponse http_check_calendar(const char* ha_url, const char* check_path,
 
   if (httpCode != 200) {
     Serial.printf("HTTP check failed, code: %d\n", httpCode);
+    captureFailure(http, url, httpCode, &response.failure);
     http.end();
     return response;
   }
@@ -275,6 +339,7 @@ FetchResponse http_fetch_chunk(
 
   if (httpCode != 200) {
     Serial.printf("HTTP fetch failed for %s, code: %d\n", endpoint, httpCode);
+    captureFailure(http, url, httpCode, &response.failure);
     http.end();
     return response;
   }
