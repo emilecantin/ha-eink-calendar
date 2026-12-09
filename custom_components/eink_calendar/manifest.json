@@ -15,7 +15,7 @@
   "dependencies": [
     "zeroconf"
   ],
-  "version": "0.6.0",
+  "version": "0.7.0",
   "iot_class": "local_polling",
   "integration_type": "device",
   "zeroconf": [
