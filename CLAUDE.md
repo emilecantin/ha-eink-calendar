@@ -223,13 +223,15 @@ but with the same counter, thresholds and retry delays. The rules live in
   a marginal network alternating with a later problem would restart the count forever.
   Failing earlier, again at the same point, a different problem in the same layer, or a
   local fault keeps counting.
-- **A screen on the panel follows the device's progress** — if an error screen is up and
-  the device now fails at the same or a later layer with a different problem, the screen
-  is replaced at once, whatever the count (the calendar is already gone, and "WiFi
-  FAILED" would be wrong once WiFi works). Falling back to an *earlier* layer waits for
-  the normal threshold again (even while setting up), so a flapping network can't redraw the panel every boot. With the
-  calendar still up, a failure always waits for the threshold.
-- **State** — `errorState` (`failures`, `shown_problem`, `furthest_layer`) is `RTC_NOINIT`, not `RTC_DATA`:
+- **A screen on the panel follows the device's progress** — with an error screen up and
+  a different problem now occurring: a *later* layer replaces the screen at once,
+  whatever the count (the calendar is already gone, and "WiFi FAILED" would be wrong
+  once WiFi works); the *same* layer replaces it once the new problem has been seen
+  twice in a row (one odd result is usually noise, and two alternating problems would
+  redraw every boot — except during setup, where it is replaced at once, and when the
+  shown problem itself hasn't occurred for 4 failed boots); an *earlier* layer waits for the normal threshold again, even
+  while setting up. With the calendar still up, a failure always waits for the threshold.
+- **State** — `errorState` (`failures`, `shown_problem`, `furthest_layer`, `last_problem`, `repeats`, `shown_absent`) is `RTC_NOINIT`, not `RTC_DATA`:
   it survives brownout and watchdog resets as well as deep sleep, so a reset during the
   37s error-screen refresh doesn't restart the fast retries. A magic word guards the
   uninitialised memory; a power-on reset clears it (reconnecting power = "try again now").
@@ -244,14 +246,18 @@ but with the same counter, thresholds and retry delays. The rules live in
   is false, so the next boot retries the same instance.
 - **HA address form** — when an HA-layer screen is drawn, the device stays awake and
   serves the HA-URL form on its own IP for 10 minutes (QR code on the screen); a
-  submitted address restarts the device as a fresh setup.
+  submitted address restarts the device as a fresh setup. While the form is open the
+  device also tries the stored address once a minute (an announce) and restarts into a
+  normal boot as soon as HA answers, so an outage that ends by itself isn't held up by
+  the form window. The probe pauses for 3 minutes after the form page is loaded, so a
+  restart can't discard an address being typed.
 - **WiFi setup network** — when the `wifi_failed` screen is drawn (5th consecutive
   failure; 1st while setting up), the "EinkCal-Setup" portal is opened for the same
   10 minutes so the WiFi settings can be changed. Before that, and on every later boot,
   a failed connect is silent: the calendar (or the error screen) stays up and the device
   sleeps for the retry delay. There is no automatic recovery step for this layer.
 - **First-time setup, no HA found** — with no address to retry, the HA-address QR/form
-  screen is shown **once** (5-minute form); later boots keep looking via mDNS quietly,
+  screen is shown **once** (10-minute form, as the screen says); later boots keep looking via mDNS quietly,
   with that screen left up and the usual back-off.
 - **Setup portal timeout** — if the portal closes with no connection during first-time
   setup or after holding BOOT, the setup screen is left on the panel and the device

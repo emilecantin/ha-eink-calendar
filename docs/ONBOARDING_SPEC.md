@@ -175,7 +175,7 @@ e. **Other HTTP error** (connection refused, timeout, 5xx) → try next mDNS res
   plus instructions: "Home Assistant non trouvé — scannez pour entrer l'adresse"
 - User scans QR → opens a simple form in their browser → enters HA URL → submits
 - ESP32 saves the URL and immediately retries `discoverAndAnnounce()`
-- If no submission within 5 minutes → sleep, with the QR screen left up. The screen
+- If no submission within 10 minutes → sleep, with the QR screen left up. The screen
   and form are shown **once**: later boots keep looking for HA via mDNS quietly,
   following the error policy's retry delays (60s, backing off to 5 then 15 min)
 

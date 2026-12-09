@@ -108,10 +108,17 @@ struct ErrorState {
   uint32_t failures;      // Consecutive failed boots since the last progress
   uint8_t shown_problem;  // Problem whose screen is on the panel, or NONE
   uint8_t furthest_layer; // Latest ErrorLayer failed at since the last success
+  uint8_t last_problem;   // Problem of the most recent failed boot
+  uint8_t repeats;        // How many boots in a row had last_problem
+  uint8_t shown_absent;   // Failed boots in a row whose problem wasn't the shown one
 };
 
 // Changes whenever the struct does, so state left by older firmware is reset
-#define ERROR_STATE_MAGIC 0xE4C0A703u
+#define ERROR_STATE_MAGIC 0xE4C0A705u
+
+// A screen whose problem hasn't occurred for this many failed boots in a row
+// is replaced, even if the problems that did occur keep alternating.
+#define ERROR_SHOWN_ABSENT_LIMIT 4
 
 // HTTPClient error codes the policy cares about, mirrored here to keep this
 // header free of Arduino dependencies.
@@ -228,6 +235,9 @@ inline void error_state_validate(ErrorState* state, bool power_on_reset) {
     state->failures = 0;
     state->shown_problem = PROBLEM_NONE;
     state->furthest_layer = LAYER_NONE;
+    state->last_problem = PROBLEM_NONE;
+    state->repeats = 0;
+    state->shown_absent = 0;
   }
 }
 
@@ -260,17 +270,38 @@ inline void error_state_record_failure(ErrorState* state, Problem problem) {
     state->furthest_layer = (uint8_t)layer;
   }
   state->failures++;
+
+  // A local fault says nothing about which named problem is current, so it
+  // neither breaks a streak nor counts against the screen on the panel.
+  if (problem == PROBLEM_NONE) {
+    return;
+  }
+  if (state->last_problem == (uint8_t)problem) {
+    if (state->repeats < UINT8_MAX) state->repeats++;
+  } else {
+    state->last_problem = (uint8_t)problem;
+    state->repeats = 1;
+  }
+  if (state->shown_problem == (uint8_t)problem) {
+    state->shown_absent = 0;
+  } else if (state->shown_absent < UINT8_MAX) {
+    state->shown_absent++;
+  }
 }
 
 inline void error_state_record_success(ErrorState* state) {
   state->failures = 0;
   state->shown_problem = PROBLEM_NONE;
   state->furthest_layer = LAYER_NONE;
+  state->last_problem = PROBLEM_NONE;
+  state->repeats = 0;
+  state->shown_absent = 0;
 }
 
 /** Record that this problem's screen is (about to be) on the panel. */
 inline void error_state_mark_shown(ErrorState* state, Problem problem) {
   state->shown_problem = problem;
+  state->shown_absent = 0;
 }
 
 /**
@@ -316,10 +347,18 @@ inline RecoveryStep error_recovery_step(const ErrorState* state, Problem problem
  *
  *  - With the calendar on the panel, only past the threshold: a failure
  *    stays silent until it has lasted.
- *  - With another error screen on the panel, at once if the device got at
- *    least as far as that screen's layer. The calendar is already gone, so
- *    waiting protects nothing, and the panel would claim e.g. "WiFi FAILED"
- *    while WiFi works and Home Assistant is what fails.
+ *  - With an error screen for an *earlier* layer on the panel, at once. The
+ *    calendar is already gone, so waiting protects nothing, and the panel
+ *    would claim e.g. "WiFi FAILED" while WiFi works and Home Assistant is
+ *    what fails.
+ *  - With an error screen for the *same* layer on the panel, once the new
+ *    problem has been seen twice in a row. One odd result is usually noise
+ *    (a lookup failing once while HA is down), and two problems alternating
+ *    would otherwise redraw the panel on every boot. Two exceptions: during
+ *    setup it is replaced at once (someone is acting, the changes are real:
+ *    "not installed" becomes "waiting for setup"); and a screen whose own
+ *    problem hasn't occurred for ERROR_SHOWN_ABSENT_LIMIT failed boots is
+ *    replaced even if the others never repeat.
  *  - With an error screen for a *later* layer on the panel (things got
  *    worse), past the normal threshold again, even during setup — so a
  *    flapping network can't redraw the panel on every boot.
@@ -335,8 +374,15 @@ inline bool error_should_draw_screen(const ErrorState* state, Problem problem,
   }
   const Problem shown = (Problem)state->shown_problem;
   if (shown != PROBLEM_NONE) {
-    return error_layer(problem) >= error_layer(shown) ||
-           state->failures >= ERROR_SCREEN_THRESHOLD;
+    const ErrorLayer layer = error_layer(problem);
+    const ErrorLayer shown_layer = error_layer(shown);
+    if (layer > shown_layer) return true;
+    if (layer == shown_layer) {
+      return setting_up ||
+             (state->last_problem == (uint8_t)problem && state->repeats >= 2) ||
+             state->shown_absent >= ERROR_SHOWN_ABSENT_LIMIT;
+    }
+    return state->failures >= ERROR_SCREEN_THRESHOLD;
   }
   const uint32_t threshold = setting_up ? 1 : ERROR_SCREEN_THRESHOLD;
   return state->failures >= threshold;
