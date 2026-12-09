@@ -2,6 +2,7 @@
 #define EINK_CALENDAR_DISPLAY_H
 
 #include <Arduino.h>
+#include "error_screen.h"
 
 // Display dimensions (portrait mode)
 #define DISPLAY_WIDTH  984
@@ -85,6 +86,18 @@ void display_show_message(const char* line1, const char* line2);
  * @param message  Error message to display
  */
 void display_show_error(const char* message);
+
+/**
+ * Display a full-screen error, laid out the same way for every problem:
+ * title (red), three status rows, cause and recovery lines, then — on the
+ * bottom half — an optional QR code with its captions, the error code and
+ * the retry cadence. Content comes from error_screen_build().
+ *
+ * @param screen  Screen content
+ * @return        false if the screen could not be drawn (out of memory), so
+ *                the caller doesn't record it as shown
+ */
+bool display_show_error_screen(const ErrorScreen* screen);
 
 /**
  * Display the setup screen with QR codes for WiFi and config URL

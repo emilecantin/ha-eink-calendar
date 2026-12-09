@@ -147,6 +147,65 @@ static void drawQRCode(QRCode* qrcode, int x, int y, int scale) {
   }
 }
 
+bool display_show_error_screen(const ErrorScreen* screen) {
+  UBYTE* image = (UBYTE*)malloc(CHUNK_BUFFER_SIZE);
+  if (!image) {
+    Serial.println("Failed to allocate display buffer");
+    return false;
+  }
+
+  // Initialize display (must call DEV_ModuleInit before EPD init)
+  DEV_ModuleInit();
+  EPD_12in48B_Init();
+  _display_initialized = true;
+
+  const bool hasQr = screen->qr_payload[0] != '\0';
+  QRCode qr;
+  uint8_t qrData[qrcode_getBufferSize(6)];
+  if (hasQr) {
+    // Version 6 at low ECC holds 134 bytes; the payload is capped below that.
+    qrcode_initText(&qr, qrData, 6, ECC_LOW, screen->qr_payload);
+  }
+
+  Paint_NewImage(image, CHUNK_WIDTH, CHUNK_HEIGHT, 0, WHITE);
+
+  // === BLACK LAYER - TOP HALF: status rows, cause and recovery ===
+  Paint_Clear(WHITE);
+  for (int i = 0; i < 3; i++) {
+    Paint_DrawString_EN(50, 90 + i * 40, screen->status[i], &Font24, WHITE, BLACK);
+  }
+  for (int i = 0; i < screen->line_count; i++) {
+    Paint_DrawString_EN(50, 230 + i * 36, screen->lines[i], &Font24, WHITE, BLACK);
+  }
+  EPD_12in48B_SendBlack1(image);
+
+  // === BLACK LAYER - BOTTOM HALF: QR code, error code, retry cadence ===
+  Paint_Clear(WHITE);
+  if (hasQr) {
+    const int qrScale = 5;
+    drawQRCode(&qr, 50, 20, qrScale);
+    const int captionX = 50 + qr.size * qrScale + 40;
+    // Font20: a full-length caption would overflow at Font24 beside the QR.
+    Paint_DrawString_EN(captionX, 70, screen->qr_caption[0], &Font20, WHITE, BLACK);
+    Paint_DrawString_EN(captionX, 110, screen->qr_caption[1], &Font20, WHITE, BLACK);
+  }
+  Paint_DrawString_EN(50, 290, screen->code, &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(50, 335, screen->retry, &Font24, WHITE, BLACK);
+  EPD_12in48B_SendBlack2(image);
+
+  // === RED LAYER: title on the top half ===
+  Paint_Clear(WHITE);
+  Paint_DrawString_EN(50, 30, screen->title, &Font24, WHITE, BLACK);
+  EPD_12in48B_SendRed1(image);
+  Paint_Clear(WHITE);
+  EPD_12in48B_SendRed2(image);
+
+  EPD_12in48B_TurnOnDisplay();
+
+  free(image);
+  return true;
+}
+
 void display_show_setup_screen(const char* ssid, const char* url) {
   UBYTE* image = (UBYTE*)malloc(CHUNK_BUFFER_SIZE);
   if (!image) {

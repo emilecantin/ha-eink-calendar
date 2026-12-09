@@ -11,6 +11,7 @@ epcal/
 │   │   ├── diagnostics.h       # Boot stage markers + reset reason names
 │   │   ├── display.*           # E-paper display driver
 │   │   ├── error_policy.h      # Failure classification + retry/recovery policy (pure, natively tested; NOT yet wired into the firmware)
+│   │   ├── error_screen.h      # Full-screen error text builder, drawn by display_show_error_screen() (pure, natively tested; NOT yet called by the firmware)
 │   │   └── http_client.*       # HTTP client with announce + ETag support
 │   └── platformio.ini          # Build config
 ├── custom_components/eink_calendar/  # Home Assistant custom component
