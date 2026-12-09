@@ -227,7 +227,7 @@ inline void error_screen_build(const ErrorContext* ctx, ErrorScreen* out) {
       error_screen_add_line(out, "Home Assistant has no E-Ink Calendar integration at this address.");
       error_screen_add_line(out, "Install the integration in Home Assistant, then restart it.");
       error_screen_add_line(out, "If it is installed, check that the address below is the right one.");
-      error_screen_add_line(out, "To change it, hold the BOOT button while powering up.");
+      error_screen_add_line(out, "To change it, power up, then hold the BOOT button within 3 seconds.");
       break;
     case PROBLEM_AWAITING_SETUP:
       error_screen_add_line(out, "Home Assistant has found this device but it is not set up yet.");
@@ -247,7 +247,7 @@ inline void error_screen_build(const ErrorContext* ctx, ErrorScreen* out) {
       error_screen_add_line(out, "Home Assistant sent a reply this device could not read.");
       error_screen_add_line(out, "Check that the address below is Home Assistant itself,");
       error_screen_add_line(out, "not a proxy.");
-      error_screen_add_line(out, "To change it, hold the BOOT button while powering up.");
+      error_screen_add_line(out, "To change it, power up, then hold the BOOT button within 3 seconds.");
       break;
     case PROBLEM_DOWNLOAD_FAILED:
       error_screen_add_line(out, "The check-in worked but downloading");
@@ -288,7 +288,7 @@ inline void error_screen_build(const ErrorContext* ctx, ErrorScreen* out) {
   }
   if (out->qr_payload[0] != '\0') {
     snprintf(out->qr_caption[1], len,
-             "Later: hold the BOOT button while powering up to open setup.");
+             "Later: power up, then hold BOOT within 3 seconds to open setup.");
   }
 
   // --- Code and retry ---

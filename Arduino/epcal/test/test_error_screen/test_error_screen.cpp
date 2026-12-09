@@ -280,12 +280,22 @@ void test_long_network_name_never_hides_the_device_ip(void) {
     TEST_ASSERT_NOT_NULL(strstr(screen.status[0], "IP 255.255.255.255)"));
 }
 
+void test_no_screen_says_to_hold_boot_while_powering_up(void) {
+    // BOOT is the ESP32 download-mode strap: held at the instant power is
+    // applied, the chip enters the bootloader and the firmware never runs.
+    for (int p = PROBLEM_WIFI_FAILED; p <= PROBLEM_DOWNLOAD_FAILED; p++) {
+        ErrorScreen screen = build(context_for((Problem)p));
+        TEST_ASSERT_FALSE(body_contains(screen, "while powering up"));
+        TEST_ASSERT_NULL(strstr(screen.qr_caption[1], "while powering up"));
+    }
+}
+
 void test_address_problems_without_a_qr_say_how_to_change_it(void) {
     // These screens say "check the address" but offer no QR code.
     TEST_ASSERT_TRUE(body_contains(build(context_for(PROBLEM_NOT_INSTALLED)),
-                                   "hold the BOOT button while powering up."));
+                                   "power up, then hold the BOOT button within 3 seconds."));
     TEST_ASSERT_TRUE(body_contains(build(context_for(PROBLEM_BAD_REPLY)),
-                                   "hold the BOOT button while powering up."));
+                                   "power up, then hold the BOOT button within 3 seconds."));
 }
 
 void test_scheme_mixups_are_hinted(void) {
@@ -478,6 +488,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_every_drawn_string_is_drawable);
     RUN_TEST(test_qr_payload_keeps_the_real_network_name);
     RUN_TEST(test_long_network_name_never_hides_the_device_ip);
+    RUN_TEST(test_no_screen_says_to_hold_boot_while_powering_up);
     RUN_TEST(test_address_problems_without_a_qr_say_how_to_change_it);
     RUN_TEST(test_scheme_mixups_are_hinted);
     RUN_TEST(test_no_fixed_sentence_is_truncated);

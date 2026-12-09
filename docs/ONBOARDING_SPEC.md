@@ -107,7 +107,7 @@ retries back off to 5 then 15 minutes.
 
 ### Re-entering setup mode
 
-Hold BOOT button (GPIO0) for 2 seconds during power-on. This forces the config portal
+Power on, then press BOOT (GPIO0) within 3 seconds and hold it for 2 seconds (holding it *while* applying power enters download mode instead). This forces the config portal
 even when WiFi credentials are already saved. The stored ETag is cleared, so the
 calendar is redrawn over the setup screen at the next successful check-in.
 

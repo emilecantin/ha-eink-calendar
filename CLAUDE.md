@@ -431,7 +431,7 @@ and explanation of why this bug keeps recurring.**
 
 ### WiFiManager Setup Mode
 
-Hold BOOT button (GPIO0) for 2 seconds during startup to enter config mode. Display shows QR codes for WiFi and config URL. Entering it clears the stored ETag, so the calendar is redrawn over the setup screen at the next successful check-in.
+Power up (plug in, or press EN), **then** press BOOT (GPIO0) within 3 seconds and hold it for 2 seconds to enter config mode. Do not hold BOOT *while* applying power: it is the download-mode strap and the firmware would not start. The 3-second wait only happens on a power-on reset, not on deep-sleep wakes. Display shows QR codes for WiFi and config URL. Entering it clears the stored ETag, so the calendar is redrawn over the setup screen at the next successful check-in.
 
 ## Architecture Decisions
 
