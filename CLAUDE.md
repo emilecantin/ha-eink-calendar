@@ -11,8 +11,10 @@ epcal/
 │   │   ├── diagnostics.h       # Boot stage markers + reset reason names
 │   │   ├── display.*           # E-paper display driver
 │   │   ├── error_policy.h      # Failure classification + retry/recovery policy (pure, natively tested; carried out by failBoot() in epcal.ino)
-│   │   ├── error_screen.h      # Full-screen error text builder, drawn by display_show_error_screen() (pure, natively tested)
-│   │   └── http_client.*       # HTTP client with announce + ETag support
+│   │   ├── error_screen.h      # Full-screen error text builder, drawn by display_show_error_screen() (pure, natively tested); text held per language
+│   │   ├── http_client.*       # HTTP client with announce + ETag support
+│   │   ├── lang.h              # Language enum + FIRMWARE_LANGUAGE, chosen at build time (-DEPCAL_LANG_FR; see "Firmware language")
+│   │   └── ui_text.h           # Setup-screen and device web-page text per language (pure, natively tested by test_ui_text)
 │   └── platformio.ini          # Build config
 ├── custom_components/eink_calendar/  # Home Assistant custom component
 │   ├── __init__.py             # Integration entry point
@@ -166,7 +168,34 @@ make upload
 
 # Build firmware and bundle into HA integration (for OTA distribution)
 make bundle
+
+# Build in French (also works with upload and bundle); English is the default
+make build FW_LANG=fr
 ```
+
+### Firmware language
+
+The language of everything the firmware shows a person is chosen at **build time**,
+one language per firmware image: `FW_LANG=en` (default) or `FW_LANG=fr`. Any other
+value is a Makefile error. To set it for one checkout without typing it every time,
+put `FW_LANG = fr` in a `local.mk` next to the Makefile (git-ignored). The Makefile
+turns it into `-DEPCAL_LANG_FR`, which `lang.h` reads as `FIRMWARE_LANGUAGE`; a bare
+`pio run` that bypasses the Makefile builds English.
+
+- **Covered**: the panel's setup screens and error screens, the Home Assistant address
+  form served by the device, and the field labels on the WiFi portal's Setup page.
+  Text lives in `ui_text.h` (setup screens + web pages) and `error_screen.h` (error
+  screens). Both languages are always compiled in, so `make test-esp` checks every
+  language in one build.
+- **Not covered**: serial logs (always English), the problem names on the error
+  screen's "Code:" line (identifiers, never translated), and WiFiManager's own portal
+  text. The calendar itself is rendered by HA and follows the device's **Language**
+  option there, independently of the firmware language.
+- **Panel text is ASCII-only** in every language — the panel fonts only have glyphs for
+  0x20..0x7E — so French on the panel is written without accents. Web-page text is
+  UTF-8 and keeps its accents.
+- `make bundle` puts a single image into the integration, so every device updated over
+  the air gets the language that image was built with.
 
 ### Monitoring serial output
 

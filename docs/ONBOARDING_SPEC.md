@@ -172,7 +172,8 @@ e. **Other HTTP error** (connection refused, timeout, 5xx) → try next mDNS res
 
 - ESP32 does **not** sleep — it stays on WiFi and starts a web server on its DHCP IP
 - Display shows a **runtime-generated QR code** pointing to `http://<current_ip>`
-  plus instructions: "Home Assistant non trouvé — scannez pour entrer l'adresse"
+  plus instructions: "HOME ASSISTANT NOT FOUND — Scan the QR code to enter the Home
+  Assistant address" (in the firmware's build language)
 - User scans QR → opens a simple form in their browser → enters HA URL → submits
 - ESP32 saves the URL and immediately retries `discoverAndAnnounce()`
 - If no submission within 10 minutes → sleep, with the QR screen left up. The screen
@@ -424,7 +425,7 @@ clear, helpful message on screen.
 | **Connecting to WiFi** | "Connecting to WiFi..." | Brief, may not be visible (fast transition) |
 | **WiFi failed** | Nothing at first (calendar stays); `wifi_failed` error screen at the 5th consecutive failure (1st during setup): "Could not join the WiFi network <name>" + QR code for the `EinkCal-Setup` network | Drawn once; the setup network is open for 10 minutes after it is drawn |
 | **Discovering HA** | "Looking for Home Assistant..." | Only shown if mDNS takes time |
-| **HA not found** | Runtime QR code → `http://<device_ip>` + "Scannez pour entrer l'adresse" | Web form served on current WiFi IP. Shown once during first-time setup; later boots retry quietly |
+| **HA not found** | Runtime QR code → `http://<device_ip>` + "Scan the QR code to enter the Home Assistant address" | Web form served on current WiFi IP. Shown once during first-time setup; later boots retry quietly |
 | **Integration not installed** | `not_installed` error screen | Polls every 60s, backing off per the error policy, until endpoint appears |
 | **Waiting for HA config** | `awaiting_setup` error screen: "Integration: WAITING FOR SETUP" + "open Settings > Devices & services and add the discovered E-Ink Calendar" | Critical for Path B — user needs to know what to do next. Drawn at the first poll |
 | **Fetching calendar** | "Updating calendar..." | Brief transition state |
@@ -441,7 +442,14 @@ clear, helpful message on screen.
   recovery, "Code:" line). See "Error policy" in `CLAUDE.md`.
 - `display_show_error(message)` — no longer called by the firmware
 - All messages should be readable at arm's length (large e-ink text)
-- Screen text is English
+- Screen text is in the firmware's build-time language: English by default, French
+  with `make build FW_LANG=fr` (one language per firmware image; see "Firmware
+  language" in `CLAUDE.md`). This covers the setup screens (`ui_text.h`), the error
+  screens (`error_screen.h`), the Home Assistant address form and the field labels on
+  the WiFi portal's Setup page. Panel text is ASCII-only, so French is unaccented
+  there. Screen text quoted in this document is the English build's.
+- The error screen title is drawn in black at double size; it gets half the line
+  width (35 characters)
 
 ### "Waiting for HA config" state
 
@@ -474,4 +482,4 @@ calendar as soon as HA reports it configured.
 3. **Device status tracking** — record last announce time, show "online/offline" in HA.
 4. ~~**Firmware update via HA**~~ — **Implemented in v1.1.0.** The announce response includes `firmware_update` when an update is available, and the ESP32 firmware downloads and flashes it via `http_ota_update()` (streaming 4KB buffer with watchdog management and stall detection). On success, the device reboots into the new firmware.
 5. **Runtime QR code on "Waiting" screen** — link to HA integrations page for easy navigation.
-6. **Bilingual display messages** — locale selection in WiFiManager or from HA config.
+6. ~~**Bilingual display messages**~~ — **Implemented as a build-time option** (`make build FW_LANG=fr`, English by default; one language per firmware image). Still open: choosing the language at runtime, in WiFiManager or from the HA config.

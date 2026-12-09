@@ -22,6 +22,7 @@
 #include "diagnostics.h"
 #include "error_policy.h"
 #include "error_screen.h"
+#include "ui_text.h"
 
 // Watchdog timeout in seconds - if the ESP32 hangs longer than this, it reboots
 #define WDT_TIMEOUT 120
@@ -45,9 +46,9 @@ int Version = 1;
 
 // WiFiManager custom parameters (shown on the advanced "Setup" page)
 char ha_url_override[128] = "";
-WiFiManagerParameter custom_ha_url("ha_url", "Home Assistant URL (leave blank for auto-detection)", "", 128);
+WiFiManagerParameter custom_ha_url("ha_url", ui_text()->web_param_ha_url, "", 128);
 char refresh_interval_str[8] = "15";
-WiFiManagerParameter custom_refresh_interval("refresh", "Refresh interval (minutes)", refresh_interval_str, 8);
+WiFiManagerParameter custom_refresh_interval("refresh", ui_text()->web_param_refresh, refresh_interval_str, 8);
 
 // Global state
 Config config;
@@ -754,8 +755,9 @@ FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant) {
   // Serve the config form
   server.on("/", HTTP_GET, [&server, &lastFormLoad]() {
     lastFormLoad = millis() | 1;
-    server.send(200, "text/html",
-      "<!DOCTYPE html><html><head>"
+    const UiText* t = ui_text();
+    String page =
+      "<!DOCTYPE html><html><head><meta charset='utf-8'>"
       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
       "<title>E-Ink Calendar</title>"
       "<style>"
@@ -764,28 +766,34 @@ FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant) {
       "box-sizing:border-box;margin:8px 0}button{background:#03a9f4;color:#fff;"
       "border:none;padding:14px 24px;font-size:1em;cursor:pointer;width:100%}"
       ".error{color:#d32f2f;font-size:0.9em;margin:4px 0;display:none}"
-      "</style></head><body>"
-      "<h1>E-Ink Calendar Setup</h1>"
-      "<p>This display could not reach Home Assistant.</p>"
-      "<p>Enter your Home Assistant URL below:</p>"
+      "</style></head><body>";
+    page += String("<h1>") + t->web_form_heading + "</h1>";
+    page += String("<p>") + t->web_form_intro + "</p>";
+    page += String("<p>") + t->web_form_prompt + "</p>";
+    page +=
       "<form method='POST' action='/save' onsubmit='return check()'>"
       "<input type='url' id='ha_url' name='ha_url' placeholder='http://homeassistant.local:8123' "
       "maxlength='127' required autofocus>"
-      "<div class='error' id='err'></div>"
-      "<br><button type='submit'>Save</button>"
+      "<div class='error' id='err'></div>";
+    page += String("<br><button type='submit'>") + t->web_form_save + "</button>";
+    // The messages go in double-quoted JS strings: translations contain
+    // apostrophes (ui_text.h guarantees they contain no double quote).
+    page +=
       "</form>"
       "<script>"
+      "function fail(m){var e=document.getElementById('err');"
+      "e.textContent=m;e.style.display='block';return false;}"
       "function check(){"
-      "var u=document.getElementById('ha_url').value.trim();"
-      "var e=document.getElementById('err');"
-      "if(!u){e.textContent='URL is required';e.style.display='block';return false;}"
-      "if(u.indexOf('http://')!==0&&u.indexOf('https://')!==0)"
-      "{e.textContent='URL must start with http:// or https://';e.style.display='block';return false;}"
-      "if(u.length>127){e.textContent='URL is too long (max 127 characters)';e.style.display='block';return false;}"
-      "e.style.display='none';return true;}"
+      "var u=document.getElementById('ha_url').value.trim();";
+    page += String("if(!u)return fail(\"") + t->web_form_err_required + "\");";
+    page += String("if(u.indexOf('http://')!==0&&u.indexOf('https://')!==0)return fail(\"") +
+            t->web_form_err_scheme + "\");";
+    page += String("if(u.length>127)return fail(\"") + t->web_form_err_too_long + "\");";
+    page +=
+      "document.getElementById('err').style.display='none';return true;}"
       "</script>"
-      "</body></html>"
-    );
+      "</body></html>";
+    server.send(200, "text/html", page);
   });
 
   server.on("/save", HTTP_POST, [&server, &submitted]() {
@@ -797,18 +805,17 @@ FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant) {
 
     if (!validateHaUrl(url.c_str())) {
       Serial.printf("Invalid HA URL rejected: '%s'\n", url.c_str());
-      server.send(400, "text/html",
-        "<!DOCTYPE html><html><head>"
+      const UiText* t = ui_text();
+      String page =
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{font-family:sans-serif;max-width:480px;margin:40px auto;padding:0 20px}"
         ".error{color:#d32f2f}</style>"
-        "</head><body>"
-        "<h1 class='error'>Invalid URL</h1>"
-        "<p>The URL must start with <b>http://</b> or <b>https://</b> "
-        "and be at most 127 characters.</p>"
-        "<p><a href='/'>Go back</a></p>"
-        "</body></html>"
-      );
+        "</head><body>";
+      page += String("<h1 class='error'>") + t->web_invalid_heading + "</h1>";
+      page += String("<p>") + t->web_invalid_body + "</p>";
+      page += String("<p><a href='/'>") + t->web_invalid_back + "</a></p></body></html>";
+      server.send(400, "text/html", page);
       return;
     }
 
@@ -823,15 +830,15 @@ FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant) {
 
     Serial.printf("HA URL saved: %s\n", config.ha_url);
 
-    server.send(200, "text/html",
-      "<!DOCTYPE html><html><head>"
+    const UiText* t = ui_text();
+    String page =
+      "<!DOCTYPE html><html><head><meta charset='utf-8'>"
       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
       "<style>body{font-family:sans-serif;max-width:480px;margin:40px auto;padding:0 20px}</style>"
-      "</head><body>"
-      "<h1>Saved!</h1>"
-      "<p>The display will now connect to Home Assistant.</p>"
-      "</body></html>"
-    );
+      "</head><body>";
+    page += String("<h1>") + t->web_saved_heading + "</h1>";
+    page += String("<p>") + t->web_saved_body + "</p></body></html>";
+    server.send(200, "text/html", page);
 
     submitted = true;
   });

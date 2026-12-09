@@ -66,3 +66,6 @@ ha-test-config/
 # Build outputs
 server/dist/
 server/coverage/
+
+# Per-checkout Makefile settings (e.g. firmware language)
+local.mk

@@ -89,7 +89,7 @@ void display_show_error(const char* message);
 
 /**
  * Display a full-screen error, laid out the same way for every problem:
- * title (red), three status rows, cause and recovery lines, then — on the
+ * title (black, double size), three status rows, cause and recovery lines, then — on the
  * bottom half — an optional QR code with its captions, the error code and
  * the retry cadence. Content comes from error_screen_build().
  *
