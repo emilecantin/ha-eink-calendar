@@ -88,7 +88,7 @@ The ESP32 will automatically:
 - Announce itself — a "Discovered" card appears in **Settings > Integrations**
 - After you configure it in HA, the calendar displays automatically
 
-To re-enter setup mode, hold the BOOT button for 2 seconds during startup.
+To re-enter setup mode, power the device up, then press the BOOT button within 3 seconds and hold it for 2 seconds. (Don't hold BOOT while plugging it in: that puts the ESP32 into download mode.)
 
 ### How Updates Work
 

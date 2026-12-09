@@ -121,7 +121,7 @@ FormOutcome serveHaUrlForm(unsigned long timeoutMs, bool probeHomeAssistant);
 bool homeAssistantAnswers();
 void enterDeepSleep(uint32_t seconds);
 uint32_t effectiveSleepSeconds(uint32_t commanded, uint32_t fallback);
-bool isSetupButtonHeld();
+bool isSetupButtonHeld(bool poweredOn);
 Problem discoverAndAnnounce(bool* haFound);
 bool promptForHaUrl();
 void startHttpsRedirect();
@@ -202,7 +202,7 @@ void setup() {
   }
 
   // Check if setup button is held - force config portal
-  bool forceSetup = isSetupButtonHeld();
+  bool forceSetup = isSetupButtonHeld(resetReason == ESP_RST_POWERON);
   if (forceSetup) {
     Serial.println("Setup button held - forcing configuration mode");
   }
@@ -1408,10 +1408,24 @@ void enterDeepSleep(uint32_t seconds) {
 /**
  * Check if setup button is being held
  * Returns true if button is held LOW for BUTTON_HOLD_TIME_MS
+ *
+ * The button is BOOT (GPIO0), the ESP32 download-mode strap: held at the
+ * instant power is applied, the chip enters the bootloader and this code
+ * never runs. So it has to be pressed *after* power-up — and to make that
+ * humanly possible, a power-on (plugging in, or the EN button) waits a few
+ * seconds for the press. Deep-sleep wakes don't wait: nobody is there, and
+ * it would cost battery on every cycle.
+ *
+ * @param poweredOn  This boot is a power-on reset
  */
-bool isSetupButtonHeld() {
-  if (digitalRead(SETUP_BUTTON_PIN) == HIGH) {
-    return false;
+bool isSetupButtonHeld(bool poweredOn) {
+  const unsigned long PRESS_WINDOW_MS = 3000;
+  unsigned long waitStart = millis();
+  while (digitalRead(SETUP_BUTTON_PIN) == HIGH) {
+    if (!poweredOn || millis() - waitStart >= PRESS_WINDOW_MS) {
+      return false;
+    }
+    delay(20);
   }
 
   Serial.println("Setup button pressed, checking hold duration...");
