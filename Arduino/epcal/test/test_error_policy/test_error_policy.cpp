@@ -259,13 +259,6 @@ void test_success_clears_everything(void) {
     TEST_ASSERT_EQUAL(PROBLEM_NONE, state.shown_problem);
 }
 
-void test_failures_of_different_kinds_still_count_as_consecutive(void) {
-    ErrorState state = fresh_state();
-    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
-    error_state_record_failure(&state, PROBLEM_HA_ERROR);
-    TEST_ASSERT_EQUAL_UINT32(2, state.failures);
-}
-
 // --- Retry back-off ---
 
 void test_retries_are_quick_until_the_screen_is_shown(void) {
@@ -354,17 +347,88 @@ void test_screen_drawn_once_per_problem(void) {
 }
 
 void test_screen_redrawn_when_the_problem_changes(void) {
-    // HA came back but the integration is erroring: the advice is different.
+    // Still the Home Assistant layer, but now it answers and rejects TLS:
+    // the advice on the panel is wrong, so it is replaced straight away.
     ErrorState state = state_after_failures(5, PROBLEM_HA_NO_ANSWER);
     error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
 
-    error_state_record_failure(&state, PROBLEM_HA_ERROR);
-    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_ERROR));
+    error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_TLS_REJECTED));
 }
 
 void test_no_screen_without_a_problem(void) {
     ErrorState state = state_after_failures(9, PROBLEM_NONE);
     TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_NONE));
+}
+
+// --- Getting further than before counts as a success for what failed ---
+
+void test_wifi_working_again_restarts_the_count_for_home_assistant(void) {
+    // Router and HA both down overnight; the router comes back first. WiFi
+    // working is a success for the WiFi problem: Home Assistant now gets its
+    // own silent retries instead of an immediate screen.
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+    TEST_ASSERT_EQUAL_UINT32(60, error_retry_delay(state.failures, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_home_assistant_answering_restarts_the_count_for_the_integration(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_HA_TLS_REJECTED);
+    error_state_record_failure(&state, PROBLEM_DEVICE_UNKNOWN);
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+}
+
+void test_wifi_working_restarts_the_count_even_straight_to_the_integration(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_ERROR);
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+}
+
+void test_the_new_layer_then_counts_up_to_its_own_screen(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+    for (int i = 0; i < ERROR_SCREEN_THRESHOLD; i++) {
+        error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    }
+    TEST_ASSERT_EQUAL_UINT32(ERROR_SCREEN_THRESHOLD, state.failures);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_getting_less_far_keeps_counting(void) {
+    // HA was failing and now WiFi fails too: things got worse, not better.
+    ErrorState state = state_after_failures(3, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    TEST_ASSERT_EQUAL_UINT32(4, state.failures);
+    // ...but WiFi then working again is progress, like any other time
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+}
+
+void test_a_different_problem_in_the_same_layer_keeps_counting(void) {
+    ErrorState state = state_after_failures(3, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
+    TEST_ASSERT_EQUAL_UINT32(4, state.failures);
+}
+
+void test_a_local_fault_keeps_counting(void) {
+    ErrorState state = state_after_failures(3, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_NONE);
+    TEST_ASSERT_EQUAL_UINT32(4, state.failures);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    TEST_ASSERT_EQUAL_UINT32(5, state.failures);
+}
+
+void test_success_forgets_the_failing_layer(void) {
+    ErrorState state = state_after_failures(3, PROBLEM_DEVICE_UNKNOWN);
+    error_state_record_success(&state);
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    TEST_ASSERT_EQUAL_UINT32(2, state.failures);
 }
 
 // --- First-time setup: someone is standing at the device ---
@@ -459,7 +523,6 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_survives_resets_that_are_not_power_on);
     RUN_TEST(test_power_on_clears_an_ongoing_outage);
     RUN_TEST(test_success_clears_everything);
-    RUN_TEST(test_failures_of_different_kinds_still_count_as_consecutive);
     RUN_TEST(test_retries_are_quick_until_the_screen_is_shown);
     RUN_TEST(test_retries_slow_down_after_the_screen);
     RUN_TEST(test_retries_never_slower_than_fifteen_minutes);
@@ -472,6 +535,14 @@ int main(int argc, char** argv) {
     RUN_TEST(test_screen_drawn_once_per_problem);
     RUN_TEST(test_screen_redrawn_when_the_problem_changes);
     RUN_TEST(test_no_screen_without_a_problem);
+    RUN_TEST(test_wifi_working_again_restarts_the_count_for_home_assistant);
+    RUN_TEST(test_home_assistant_answering_restarts_the_count_for_the_integration);
+    RUN_TEST(test_wifi_working_restarts_the_count_even_straight_to_the_integration);
+    RUN_TEST(test_the_new_layer_then_counts_up_to_its_own_screen);
+    RUN_TEST(test_getting_less_far_keeps_counting);
+    RUN_TEST(test_a_different_problem_in_the_same_layer_keeps_counting);
+    RUN_TEST(test_a_local_fault_keeps_counting);
+    RUN_TEST(test_success_forgets_the_failing_layer);
     RUN_TEST(test_during_setup_the_screen_is_drawn_at_the_first_failure);
     RUN_TEST(test_during_setup_the_screen_is_still_drawn_once_per_problem);
     RUN_TEST(test_awaiting_setup_keeps_polling_quickly_for_a_while);
