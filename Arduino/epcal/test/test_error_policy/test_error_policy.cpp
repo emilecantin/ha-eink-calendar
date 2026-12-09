@@ -366,15 +366,67 @@ void test_no_screen_without_a_problem(void) {
 void test_wifi_working_again_restarts_the_count_for_home_assistant(void) {
     // Router and HA both down overnight; the router comes back first. WiFi
     // working is a success for the WiFi problem: Home Assistant now gets its
-    // own silent retries instead of an immediate screen.
+    // own count and its own quick retries.
     ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
     error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
 
     error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
 
     TEST_ASSERT_EQUAL_UINT32(1, state.failures);
-    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
     TEST_ASSERT_EQUAL_UINT32(60, error_retry_delay(state.failures, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_a_screen_on_the_panel_is_updated_as_soon_as_it_is_out_of_date(void) {
+    // The panel says "WiFi FAILED" but WiFi works now and Home Assistant is
+    // what fails. The calendar is already gone, so there is nothing to
+    // protect by waiting: show the current state at once.
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_an_updated_screen_is_still_drawn_only_once(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_with_the_calendar_still_up_a_new_layer_waits_for_its_own_threshold(void) {
+    // WiFi failed a few times without a screen, then Home Assistant fails:
+    // the calendar is still on the panel, so the failure stays silent.
+    ErrorState state = state_after_failures(3, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_falling_back_to_an_earlier_layer_waits_before_replacing_the_screen(void) {
+    // "Home Assistant FAILED" is showing and now WiFi drops for one boot: a
+    // flapping network must not redraw the panel every minute.
+    ErrorState state = state_after_failures(1, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_WIFI_FAILED));
+
+    for (int i = 0; i < ERROR_SCREEN_THRESHOLD; i++) {
+        error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    }
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_WIFI_FAILED));
+}
+
+void test_a_local_fault_never_replaces_a_screen(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_NONE);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_NONE));
 }
 
 void test_home_assistant_answering_restarts_the_count_for_the_integration(void) {
@@ -536,6 +588,11 @@ int main(int argc, char** argv) {
     RUN_TEST(test_screen_redrawn_when_the_problem_changes);
     RUN_TEST(test_no_screen_without_a_problem);
     RUN_TEST(test_wifi_working_again_restarts_the_count_for_home_assistant);
+    RUN_TEST(test_a_screen_on_the_panel_is_updated_as_soon_as_it_is_out_of_date);
+    RUN_TEST(test_an_updated_screen_is_still_drawn_only_once);
+    RUN_TEST(test_with_the_calendar_still_up_a_new_layer_waits_for_its_own_threshold);
+    RUN_TEST(test_falling_back_to_an_earlier_layer_waits_before_replacing_the_screen);
+    RUN_TEST(test_a_local_fault_never_replaces_a_screen);
     RUN_TEST(test_home_assistant_answering_restarts_the_count_for_the_integration);
     RUN_TEST(test_wifi_working_restarts_the_count_even_straight_to_the_integration);
     RUN_TEST(test_the_new_layer_then_counts_up_to_its_own_screen);

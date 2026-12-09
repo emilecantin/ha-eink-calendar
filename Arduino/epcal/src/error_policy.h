@@ -306,9 +306,18 @@ inline RecoveryStep error_recovery_step(const ErrorState* state, Problem problem
 }
 
 /**
- * Whether to draw this problem's error screen now: past the threshold, and
- * not already showing it. A different problem redraws, because the advice
- * on screen would otherwise be wrong.
+ * Whether to draw this problem's error screen now. Never when it is already
+ * the one showing. Otherwise:
+ *
+ *  - With the calendar on the panel, only past the threshold: a failure
+ *    stays silent until it has lasted.
+ *  - With another error screen on the panel, at once if the device got at
+ *    least as far as that screen's layer. The calendar is already gone, so
+ *    waiting protects nothing, and the panel would claim e.g. "WiFi FAILED"
+ *    while WiFi works and Home Assistant is what fails.
+ *  - With an error screen for a *later* layer on the panel (things got
+ *    worse), past the threshold again — so a flapping network can't redraw
+ *    the panel on every boot.
  *
  * @param setting_up  The device has never been fully configured. Someone is
  *                    standing at it, so the screen appears at the first
@@ -316,10 +325,15 @@ inline RecoveryStep error_recovery_step(const ErrorState* state, Problem problem
  */
 inline bool error_should_draw_screen(const ErrorState* state, Problem problem,
                                      bool setting_up = false) {
+  if (problem == PROBLEM_NONE || state->shown_problem == problem) {
+    return false;
+  }
+  const Problem shown = (Problem)state->shown_problem;
+  if (shown != PROBLEM_NONE && error_layer(problem) >= error_layer(shown)) {
+    return true;
+  }
   const uint32_t threshold = setting_up ? 1 : ERROR_SCREEN_THRESHOLD;
-  return problem != PROBLEM_NONE &&
-         state->failures >= threshold &&
-         state->shown_problem != problem;
+  return state->failures >= threshold;
 }
 
 /** What the user can do on the device itself about this problem. */
