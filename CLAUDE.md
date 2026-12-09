@@ -219,9 +219,17 @@ but with the same counter, thresholds and retry delays. The rules live in
   Home Assistant → integration), so failing at a later layer than last time means the
   earlier problem is fixed. The counter restarts and the new problem gets its own
   silent retries before its screen (after a power cut the router is usually back before
-  HA). Failing earlier, a different problem in the same layer, or a local fault keeps
-  counting. The old screen stays on the panel until the new one is due.
-- **State** — `errorState` (`failures`, `shown_problem`, `failing_layer`) is `RTC_NOINIT`, not `RTC_DATA`:
+  HA). Only the first time a layer is reached since the last success counts — otherwise
+  a marginal network alternating with a later problem would restart the count forever.
+  Failing earlier, again at the same point, a different problem in the same layer, or a
+  local fault keeps counting.
+- **A screen on the panel follows the device's progress** — if an error screen is up and
+  the device now fails at the same or a later layer with a different problem, the screen
+  is replaced at once, whatever the count (the calendar is already gone, and "WiFi
+  FAILED" would be wrong once WiFi works). Falling back to an *earlier* layer waits for
+  the normal threshold again (even while setting up), so a flapping network can't redraw the panel every boot. With the
+  calendar still up, a failure always waits for the threshold.
+- **State** — `errorState` (`failures`, `shown_problem`, `furthest_layer`) is `RTC_NOINIT`, not `RTC_DATA`:
   it survives brownout and watchdog resets as well as deep sleep, so a reset during the
   37s error-screen refresh doesn't restart the fast retries. A magic word guards the
   uninitialised memory; a power-on reset clears it (reconnecting power = "try again now").
