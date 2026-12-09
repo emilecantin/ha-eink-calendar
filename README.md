@@ -12,7 +12,7 @@ A battery-powered IoT calendar display that shows your Home Assistant calendar e
 - **Device discovery** — ESP32 auto-discovers HA via mDNS, appears as a discovered device
 - **Weather integration** — Shows daily forecast from any HA weather entity
 - **Waste collection** — Icon-only display for waste/recycling calendars
-- **Multi-language** — French and English, configurable per device
+- **Multi-language** — French and English calendar, configurable per device; the firmware's own setup and error screens are built in either language
 - **Multi-device** — Each ESP32 gets its own config entry with independent settings
 
 ## Hardware Requirements
@@ -74,6 +74,18 @@ The firmware is in `Arduino/epcal/` and uses PlatformIO.
 cd Arduino/epcal
 pio run -t upload
 ```
+
+#### Firmware language
+
+The device's own screens (WiFi setup, "Home Assistant not found", error screens) and the small web pages it serves are in English by default. To build them in French, use the Makefile at the repository root:
+
+```bash
+make upload FW_LANG=fr   # also: make build FW_LANG=fr, make bundle FW_LANG=fr
+```
+
+To make French the default for your checkout, create a `local.mk` file next to the Makefile (it is git-ignored) containing `FW_LANG = fr`.
+
+The language is fixed when the firmware is built — one language per firmware image — and is separate from the calendar's **Language** option in Home Assistant. On the panel, French is written without accents because the panel fonts have no accented characters.
 
 ### First-Time Setup
 
@@ -161,6 +173,8 @@ Ensure `DEV_ModuleInit()` is called before `EPD_12in48B_Init()` in the firmware.
 
 ### Calendar shows wrong language
 Change the **Language** setting in the device options (**Settings > Devices & Services > E-Ink Calendar > Configure**).
+
+That setting covers the calendar only. The setup and error screens drawn by the device itself use the language the firmware was built with — see [Firmware language](#firmware-language).
 
 ### Weather not showing
 - Some weather integrations don't include today in their daily forecast — the integration falls back to current conditions automatically

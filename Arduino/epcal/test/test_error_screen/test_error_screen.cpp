@@ -31,11 +31,17 @@ static ErrorContext context_for(Problem problem) {
     return ctx;
 }
 
-static ErrorScreen build(const ErrorContext& ctx) {
+static ErrorScreen build_in(const ErrorContext& ctx, Language lang) {
     ErrorScreen screen;
     memset(&screen, 0x5A, sizeof(screen));  // must not rely on zeroed memory
-    error_screen_build(&ctx, &screen);
+    error_screen_build(&ctx, &screen, lang);
     return screen;
+}
+
+// The wording tests below pin the English text, whatever language this
+// build of the tests defaults to.
+static ErrorScreen build(const ErrorContext& ctx) {
+    return build_in(ctx, LANG_EN);
 }
 
 static bool body_contains(const ErrorScreen& screen, const char* needle) {
@@ -368,6 +374,179 @@ void test_retry_line_states_the_slowest_cadence(void) {
 // hold is that no *fixed* sentence is cut: every body line has to end in
 // sentence punctuation, which a truncated line would not (the only variable
 // line, "Address: ...", is exempt — an overlong URL may be cut).
+// --- Languages: every screen exists in each, within the same limits ---
+
+static const Language ALL_LANGUAGES[] = {LANG_EN, LANG_FR};
+static const int LANGUAGE_COUNT = sizeof(ALL_LANGUAGES) / sizeof(ALL_LANGUAGES[0]);
+
+static bool is_drawable(const char* text) {
+    for (; *text; text++) {
+        if ((unsigned char)*text < 0x20 || (unsigned char)*text > 0x7E) return false;
+    }
+    return true;
+}
+
+void test_every_language_fits_the_panel(void) {
+    // Longest realistic variable parts: nothing fixed may be pushed off.
+    for (int l = 0; l < LANGUAGE_COUNT; l++) {
+        const char* address_prefix = error_screen_text(ALL_LANGUAGES[l])->address;
+        size_t prefix_len = strcspn(address_prefix, "%");
+        for (int i = 0; i < PROBLEM_COUNT; i++) {
+            ErrorContext ctx = context_for(ALL_PROBLEMS[i]);
+            ctx.tls_error = -0x7FFF;
+            ErrorScreen screen = build_in(ctx, ALL_LANGUAGES[l]);
+            const char* name = error_problem_name(ALL_PROBLEMS[i]);
+
+            TEST_ASSERT_TRUE_MESSAGE(strlen(screen.title) > 0, name);
+            TEST_ASSERT_TRUE_MESSAGE(strlen(screen.title) <= ERROR_SCREEN_TITLE_CHARS,
+                                     screen.title);
+            TEST_ASSERT_TRUE_MESSAGE(screen.line_count > 0, name);
+            TEST_ASSERT_TRUE_MESSAGE(screen.line_count <= ERROR_SCREEN_MAX_LINES, name);
+            for (int s = 0; s < 3; s++) {
+                TEST_ASSERT_TRUE_MESSAGE(strlen(screen.status[s]) < ERROR_SCREEN_LINE_CHARS,
+                                         screen.status[s]);
+            }
+            for (int line = 0; line < screen.line_count; line++) {
+                const char* text = screen.lines[line];
+                size_t len = strlen(text);
+                TEST_ASSERT_TRUE_MESSAGE(len > 0, name);
+                TEST_ASSERT_TRUE_MESSAGE(len < ERROR_SCREEN_LINE_CHARS, text);
+                TEST_ASSERT_TRUE_MESSAGE(is_drawable(text), text);
+                if (strncmp(text, address_prefix, prefix_len) == 0) continue;
+                if (text[len - 1] != '.') {
+                    TEST_ASSERT_TRUE_MESSAGE(line < screen.line_count - 1, text);
+                }
+            }
+            for (int c = 0; c < 2; c++) {
+                size_t len = strlen(screen.qr_caption[c]);
+                TEST_ASSERT_TRUE_MESSAGE(len < ERROR_SCREEN_LINE_CHARS, screen.qr_caption[c]);
+                TEST_ASSERT_TRUE_MESSAGE(is_drawable(screen.qr_caption[c]), screen.qr_caption[c]);
+                if (len > 0) {
+                    TEST_ASSERT_EQUAL_MESSAGE('.', screen.qr_caption[c][len - 1],
+                                              screen.qr_caption[c]);
+                }
+            }
+            size_t retry_len = strlen(screen.retry);
+            TEST_ASSERT_TRUE_MESSAGE(retry_len < ERROR_SCREEN_LINE_CHARS, screen.retry);
+            TEST_ASSERT_EQUAL_MESSAGE('.', screen.retry[retry_len - 1], screen.retry);
+            TEST_ASSERT_TRUE_MESSAGE(is_drawable(screen.retry), screen.retry);
+            TEST_ASSERT_TRUE_MESSAGE(is_drawable(screen.title), screen.title);
+        }
+    }
+}
+
+void test_a_long_network_name_fits_in_every_language(void) {
+    for (int l = 0; l < LANGUAGE_COUNT; l++) {
+        ErrorContext ctx = context_for(PROBLEM_WIFI_FAILED);
+        ctx.wifi_ssid = "12345678901234567890123456789012";  // 32: the maximum
+        ErrorScreen screen = build_in(ctx, ALL_LANGUAGES[l]);
+        size_t len = strlen(screen.lines[0]);
+        TEST_ASSERT_TRUE_MESSAGE(len < ERROR_SCREEN_LINE_CHARS, screen.lines[0]);
+        TEST_ASSERT_EQUAL_MESSAGE('.', screen.lines[0][len - 1], screen.lines[0]);
+    }
+}
+
+void test_languages_differ_only_in_prose(void) {
+    // What is scanned or looked up must be identical: QR payload, code line.
+    for (int i = 0; i < PROBLEM_COUNT; i++) {
+        ErrorContext ctx = context_for(ALL_PROBLEMS[i]);
+        ctx.tls_error = TLS_EOF;
+        ErrorScreen en = build_in(ctx, LANG_EN);
+        ErrorScreen fr = build_in(ctx, LANG_FR);
+        TEST_ASSERT_EQUAL_STRING(en.qr_payload, fr.qr_payload);
+        TEST_ASSERT_EQUAL_STRING(en.code, fr.code);
+        TEST_ASSERT_EQUAL(en.line_count, fr.line_count);
+        TEST_ASSERT_TRUE(strcmp(en.title, fr.title) != 0);
+        TEST_ASSERT_TRUE(strcmp(en.lines[0], fr.lines[0]) != 0);
+        TEST_ASSERT_TRUE(strcmp(en.retry, fr.retry) != 0);
+    }
+}
+
+// The formats are no longer literals, so the compiler can't check them: a
+// translation with %u where the code passes a string would crash on the
+// device. Every language must use the same conversions in the same order.
+static void conversions_of(const char* fmt, char* out, size_t out_size) {
+    size_t n = 0;
+    for (const char* c = fmt; *c && n + 2 < out_size; c++) {
+        if (*c != '%') continue;
+        c++;
+        while (*c && strchr(".0123456789", *c)) c++;  // precision / width
+        out[n++] = *c ? *c : '?';
+        if (!*c) break;
+    }
+    out[n] = '\0';
+}
+
+static void assert_same_conversions(const char* en, const char* fr, const char* expected) {
+    char a[16], b[16];
+    conversions_of(en, a, sizeof(a));
+    conversions_of(fr, b, sizeof(b));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(expected, a, en);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(expected, b, fr);
+}
+
+void test_every_language_uses_the_same_format_arguments(void) {
+    const ErrorText* en = error_screen_text(LANG_EN);
+    const ErrorText* fr = error_screen_text(LANG_FR);
+    assert_same_conversions(en->status_wifi, fr->status_wifi, "s");
+    assert_same_conversions(en->status_wifi_detail, fr->status_wifi_detail, "sss");
+    assert_same_conversions(en->status_home_assistant, fr->status_home_assistant, "s");
+    assert_same_conversions(en->status_integration, fr->status_integration, "s");
+    assert_same_conversions(en->address, fr->address, "s");
+    assert_same_conversions(en->caption_wifi, fr->caption_wifi, "su");
+    assert_same_conversions(en->caption_form, fr->caption_form, "u");
+    assert_same_conversions(en->retry, fr->retry, "u");
+    assert_same_conversions(en->change_address, fr->change_address, "");
+    assert_same_conversions(en->caption_later, fr->caption_later, "");
+
+    // Problem lines: at most one %s (the network name), nothing else.
+    for (int l = 0; l < LANGUAGE_COUNT; l++) {
+        for (int i = 0; i < PROBLEM_COUNT; i++) {
+            const char* const* lines =
+                error_screen_problem_lines(ALL_LANGUAGES[l], ALL_PROBLEMS[i]);
+            TEST_ASSERT_NOT_NULL(lines);
+            for (; *lines; lines++) {
+                char conv[16];
+                conversions_of(*lines, conv, sizeof(conv));
+                TEST_ASSERT_TRUE_MESSAGE(strcmp(conv, "") == 0 || strcmp(conv, "s") == 0,
+                                         *lines);
+            }
+        }
+    }
+}
+
+void test_french_screen_reads_as_french(void) {
+    ErrorContext ctx = context_for(PROBLEM_HA_TLS_REJECTED);
+    ctx.tls_error = TLS_EOF;
+    ErrorScreen screen = build_in(ctx, LANG_FR);
+    TEST_ASSERT_EQUAL_STRING("Probleme: connexion Home Assistant", screen.title);
+    TEST_ASSERT_EQUAL_STRING("WiFi:            OK (HomeWiFi, IP 192.168.1.149)", screen.status[0]);
+    TEST_ASSERT_EQUAL_STRING("Home Assistant:  ECHEC", screen.status[1]);
+    TEST_ASSERT_EQUAL_STRING("Integration:     non atteint", screen.status[2]);
+    TEST_ASSERT_TRUE(body_contains(screen, "TLS 1.2"));
+    TEST_ASSERT_TRUE(body_contains(screen, "Adresse: https://ha.example.com:8123"));
+    TEST_ASSERT_EQUAL_STRING("Code: ha_tls_rejected, TLS -0x7280", screen.code);
+    TEST_ASSERT_NOT_NULL(strstr(screen.qr_caption[0], "10 min"));
+    TEST_ASSERT_NOT_NULL(strstr(screen.retry, "15 minutes"));
+}
+
+void test_the_default_language_is_the_build_option(void) {
+    ErrorContext ctx = context_for(PROBLEM_WIFI_FAILED);
+    ErrorScreen by_default;
+    error_screen_build(&ctx, &by_default);
+    ErrorScreen expected = build_in(ctx, FIRMWARE_LANGUAGE);
+    TEST_ASSERT_EQUAL_STRING(expected.title, by_default.title);
+}
+
+void test_every_title_fits_at_double_size(void) {
+    // The title is drawn at twice the body size, so it has half the room.
+    for (int p = PROBLEM_WIFI_FAILED; p <= PROBLEM_DOWNLOAD_FAILED; p++) {
+        ErrorScreen screen = build(context_for((Problem)p));
+        TEST_ASSERT_TRUE(strlen(screen.title) > 0);
+        TEST_ASSERT_TRUE(strlen(screen.title) <= ERROR_SCREEN_TITLE_CHARS);
+    }
+}
+
 void test_no_fixed_sentence_is_truncated(void) {
     for (int i = 0; i < PROBLEM_COUNT; i++) {
         ErrorContext ctx = context_for(ALL_PROBLEMS[i]);
@@ -491,6 +670,13 @@ int main(int argc, char** argv) {
     RUN_TEST(test_no_screen_says_to_hold_boot_while_powering_up);
     RUN_TEST(test_address_problems_without_a_qr_say_how_to_change_it);
     RUN_TEST(test_scheme_mixups_are_hinted);
+    RUN_TEST(test_every_language_fits_the_panel);
+    RUN_TEST(test_a_long_network_name_fits_in_every_language);
+    RUN_TEST(test_languages_differ_only_in_prose);
+    RUN_TEST(test_every_language_uses_the_same_format_arguments);
+    RUN_TEST(test_french_screen_reads_as_french);
+    RUN_TEST(test_the_default_language_is_the_build_option);
+    RUN_TEST(test_every_title_fits_at_double_size);
     RUN_TEST(test_no_fixed_sentence_is_truncated);
     RUN_TEST(test_lines_are_wrapped_sentences_not_cut_ones);
     RUN_TEST(test_overlong_inputs_still_fit);

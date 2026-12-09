@@ -6,8 +6,24 @@ FW_VERSION = $(shell cat $(PIO_DIR)/firmware.version)
 VENV = .venv
 PYTEST = $(VENV)/bin/python -m pytest
 
-# Pass firmware version to PlatformIO as a build flag
-export PLATFORMIO_BUILD_FLAGS = -DFIRMWARE_VERSION='"$(FW_VERSION)"'
+# Settings for this checkout only (not committed), e.g. `FW_LANG = fr`
+-include local.mk
+
+# Language of the firmware's screens and pages: en (default) or fr.
+# One language per firmware image — see Arduino/epcal/src/lang.h.
+#   make build FW_LANG=fr
+FW_LANG ?= en
+override FW_LANG := $(strip $(FW_LANG))
+ifeq ($(FW_LANG),fr)
+FW_LANG_FLAG = -DEPCAL_LANG_FR
+else ifeq ($(FW_LANG),en)
+FW_LANG_FLAG =
+else
+$(error FW_LANG must be "en" or "fr", not "$(FW_LANG)")
+endif
+
+# Pass firmware version and language to PlatformIO as build flags
+export PLATFORMIO_BUILD_FLAGS = -DFIRMWARE_VERSION='"$(FW_VERSION)"' $(FW_LANG_FLAG)
 
 # --- Firmware ---
 
@@ -15,13 +31,14 @@ export PLATFORMIO_BUILD_FLAGS = -DFIRMWARE_VERSION='"$(FW_VERSION)"'
 # (see platformio.ini: it deliberately excludes the firmware sources), so it has
 # no main() and cannot link under `pio run` — it is exercised via `make test-esp`.
 build:
-	@echo "Building firmware v$(FW_VERSION)..."
+	@echo "Building firmware v$(FW_VERSION) (language: $(FW_LANG))..."
 	pio run -d $(PIO_DIR) -e esp32dev
 
 bundle: build
 	cp $(FIRMWARE_BIN) $(COMPONENT_DIR)/firmware.bin
 	cp $(PIO_DIR)/firmware.version $(COMPONENT_DIR)/firmware.version
-	@echo "Bundled firmware v$(FW_VERSION) into $(COMPONENT_DIR)/"
+	@echo "Bundled firmware v$(FW_VERSION) (language: $(FW_LANG)) into $(COMPONENT_DIR)/"
+	@echo "Every device updated over the air from this bundle gets that language."
 
 upload:
 	pio run -d $(PIO_DIR) -e esp32dev -t upload

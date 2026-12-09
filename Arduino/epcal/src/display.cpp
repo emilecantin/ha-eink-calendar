@@ -1,4 +1,5 @@
 #include "display.h"
+#include "ui_text.h"
 #include "DEV_Config.h"
 #include "utility/EPD_12in48b.h"
 #include "GUI_Paint.h"
@@ -130,6 +131,34 @@ void display_show_error(const char* message) {
 }
 
 /**
+ * Draw text at an integer multiple of a font's size. The library's largest
+ * font is 24 px, too small for a heading read from across a room.
+ *
+ * Characters outside the font's range (0x20..0x7E) are skipped: the glyph
+ * table has nothing for them and the lookup would read past its end.
+ */
+static void drawStringScaled(int x, int y, const char* text, sFONT* font, int scale) {
+  const int bytesPerRow = (font->Width + 7) / 8;
+  for (; *text != '\0'; text++, x += font->Width * scale) {
+    const unsigned char c = (unsigned char)*text;
+    if (c < 0x20 || c > 0x7E) continue;
+    if (x + font->Width * scale > CHUNK_WIDTH) break;
+    const unsigned char* glyph = &font->table[(c - ' ') * font->Height * bytesPerRow];
+    for (int row = 0; row < font->Height; row++) {
+      for (int col = 0; col < font->Width; col++) {
+        if (glyph[row * bytesPerRow + col / 8] & (0x80 >> (col % 8))) {
+          for (int dy = 0; dy < scale; dy++) {
+            for (int dx = 0; dx < scale; dx++) {
+              Paint_SetPixel(x + col * scale + dx, y + row * scale + dy, BLACK);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
  * Helper: draw a QR code onto the current Paint image at (x, y) with given pixel scale.
  */
 static void drawQRCode(QRCode* qrcode, int x, int y, int scale) {
@@ -169,10 +198,13 @@ bool display_show_error_screen(const ErrorScreen* screen) {
 
   Paint_NewImage(image, CHUNK_WIDTH, CHUNK_HEIGHT, 0, WHITE);
 
-  // === BLACK LAYER - TOP HALF: status rows, cause and recovery ===
+  // === BLACK LAYER - TOP HALF: title, status rows, cause and recovery ===
   Paint_Clear(WHITE);
+  // Title in black at double size: red at body size was too faint to be
+  // the first thing seen.
+  drawStringScaled(50, 20, screen->title, &Font24, 2);
   for (int i = 0; i < 3; i++) {
-    Paint_DrawString_EN(50, 90 + i * 40, screen->status[i], &Font24, WHITE, BLACK);
+    Paint_DrawString_EN(50, 95 + i * 40, screen->status[i], &Font24, WHITE, BLACK);
   }
   for (int i = 0; i < screen->line_count; i++) {
     Paint_DrawString_EN(50, 230 + i * 36, screen->lines[i], &Font24, WHITE, BLACK);
@@ -193,11 +225,9 @@ bool display_show_error_screen(const ErrorScreen* screen) {
   Paint_DrawString_EN(50, 335, screen->retry, &Font24, WHITE, BLACK);
   EPD_12in48B_SendBlack2(image);
 
-  // === RED LAYER: title on the top half ===
+  // === RED LAYER: nothing ===
   Paint_Clear(WHITE);
-  Paint_DrawString_EN(50, 30, screen->title, &Font24, WHITE, BLACK);
   EPD_12in48B_SendRed1(image);
-  Paint_Clear(WHITE);
   EPD_12in48B_SendRed2(image);
 
   EPD_12in48B_TurnOnDisplay();
@@ -207,6 +237,7 @@ bool display_show_error_screen(const ErrorScreen* screen) {
 }
 
 void display_show_setup_screen(const char* ssid, const char* url) {
+  const UiText* t = ui_text();
   UBYTE* image = (UBYTE*)malloc(CHUNK_BUFFER_SIZE);
   if (!image) {
     Serial.println("Failed to allocate display buffer");
@@ -234,37 +265,37 @@ void display_show_setup_screen(const char* ssid, const char* url) {
   Paint_NewImage(image, CHUNK_WIDTH, CHUNK_HEIGHT, 0, WHITE);
   Paint_Clear(WHITE);
 
-  Paint_DrawString_EN(50, 20, "E-INK CALENDAR", &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(50, 20, t->panel_setup_title, &Font24, WHITE, BLACK);
 
   // Step 1 with WiFi QR
   int qrScale = 5;
   int qrSize = wifiQr.size * qrScale;
 
-  Paint_DrawString_EN(50, 70, "1. Connectez-vous au WiFi", &Font24, WHITE, BLACK);
-  Paint_DrawString_EN(70, 110, "du calendrier:", &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 70, t->panel_setup_step1, &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(70, 110, t->panel_setup_step1_sub, &Font20, WHITE, BLACK);
   drawQRCode(&wifiQr, 70, 155, qrScale);
   Paint_DrawString_EN(70, 155 + qrSize + 10, ssid, &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(70, 155 + qrSize + 35, "(pas de mot de passe)", &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(70, 155 + qrSize + 35, t->panel_setup_no_password, &Font16, WHITE, BLACK);
 
   // Step 2 with config URL QR on the right side
   int rightX = CHUNK_WIDTH / 2 + 50;
-  Paint_DrawString_EN(rightX, 70, "2. Ouvrez cette page:", &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(rightX, 70, t->panel_setup_step2, &Font24, WHITE, BLACK);
   drawQRCode(&urlQr, rightX, 155, qrScale);
   Paint_DrawString_EN(rightX, 155 + qrSize + 10, url, &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(rightX, 155 + qrSize + 35, "(ou appuyez sur la notification)", &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(rightX, 155 + qrSize + 35, t->panel_setup_step2_hint, &Font16, WHITE, BLACK);
 
   EPD_12in48B_SendBlack1(image);
 
   // === BLACK LAYER - BOTTOM HALF ===
   Paint_Clear(WHITE);
 
-  Paint_DrawString_EN(50, 40, "3. Choisissez votre reseau WiFi", &Font24, WHITE, BLACK);
-  Paint_DrawString_EN(70, 85, "et entrez le mot de passe.", &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 40, t->panel_setup_step3, &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(70, 85, t->panel_setup_step3_sub, &Font20, WHITE, BLACK);
 
-  Paint_DrawString_EN(50, 150, "4. Appuyez sur 'Save'", &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(50, 150, t->panel_setup_step4, &Font24, WHITE, BLACK);
 
-  Paint_DrawString_EN(50, 230, "Le calendrier se connectera", &Font20, WHITE, BLACK);
-  Paint_DrawString_EN(50, 260, "automatiquement a Home Assistant.", &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 230, t->panel_setup_outro1, &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 260, t->panel_setup_outro2, &Font20, WHITE, BLACK);
 
   EPD_12in48B_SendBlack2(image);
 
@@ -280,6 +311,7 @@ void display_show_setup_screen(const char* ssid, const char* url) {
 }
 
 void display_show_ha_config_screen(const char* url) {
+  const UiText* t = ui_text();
   UBYTE* image = (UBYTE*)malloc(CHUNK_BUFFER_SIZE);
   if (!image) {
     Serial.println("Failed to allocate display buffer");
@@ -299,9 +331,9 @@ void display_show_ha_config_screen(const char* url) {
   Paint_NewImage(image, CHUNK_WIDTH, CHUNK_HEIGHT, 0, WHITE);
   Paint_Clear(WHITE);
 
-  Paint_DrawString_EN(50, 30, "HOME ASSISTANT NON TROUVE", &Font24, WHITE, BLACK);
-  Paint_DrawString_EN(50, 70, "Scannez le code QR pour entrer", &Font20, WHITE, BLACK);
-  Paint_DrawString_EN(50, 100, "l'adresse de Home Assistant:", &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 30, t->panel_ha_title, &Font24, WHITE, BLACK);
+  Paint_DrawString_EN(50, 70, t->panel_ha_scan1, &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 100, t->panel_ha_scan2, &Font20, WHITE, BLACK);
 
   // Draw QR code centered — scale 6 gives ~250px for version 6 (41 modules)
   int qrPixelSize = 6;
@@ -317,14 +349,14 @@ void display_show_ha_config_screen(const char* url) {
 
   // === BLACK LAYER - BOTTOM HALF ===
   Paint_Clear(WHITE);
-  Paint_DrawString_EN(50, 50, "Ou entrez l'adresse manuellement:", &Font20, WHITE, BLACK);
-  Paint_DrawString_EN(50, 90, "1. Ouvrez le lien ci-dessus", &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(50, 120, "2. Entrez l'URL de Home Assistant", &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(50, 150, "   (ex: http://homeassistant.local:8123)", &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(50, 180, "3. Cliquez 'Save'", &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 50, t->panel_ha_manual, &Font20, WHITE, BLACK);
+  Paint_DrawString_EN(50, 90, t->panel_ha_step1, &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 120, t->panel_ha_step2, &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 150, t->panel_ha_step2_example, &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 180, t->panel_ha_step3, &Font16, WHITE, BLACK);
   // The form is only served for a while: say so, and how to get it back
-  Paint_DrawString_EN(50, 240, "Page ouverte pendant 10 minutes.", &Font16, WHITE, BLACK);
-  Paint_DrawString_EN(50, 270, "Ensuite: debranchez et rebranchez l'appareil.", &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 240, t->panel_ha_window, &Font16, WHITE, BLACK);
+  Paint_DrawString_EN(50, 270, t->panel_ha_reopen, &Font16, WHITE, BLACK);
   EPD_12in48B_SendBlack2(image);
 
   // === RED LAYER - empty ===
