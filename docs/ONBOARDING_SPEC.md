@@ -96,12 +96,20 @@ gets to the point of having a powered-on, firmware-loaded ESP32.
 9. WiFiManager connects to the home WiFi network.
 
 **Success**: ESP32 is on the home WiFi. Proceed to Step 2.
-**Failure**: WiFi connect fails after 5 retries → display shows "WiFi connection failed" → deep sleep 5 min → retry from Step 1.
+**Failure**: the portal times out (10 min) with no connection → the setup screen stays on the display → deep sleep 5 min → retry from Step 1.
+
+If saved credentials later stop working, the device does **not** reopen the portal on
+every boot. The failure follows the firmware error policy (see "Error policy" in
+`CLAUDE.md`): silent at first, with the calendar left up and a retry in 60s; at the 5th
+consecutive failure (the 1st if HA has never accepted the device) the `wifi_failed`
+error screen is drawn once and the `EinkCal-Setup` network is opened for 10 minutes;
+retries back off to 5 then 15 minutes.
 
 ### Re-entering setup mode
 
 Hold BOOT button (GPIO0) for 2 seconds during power-on. This forces the config portal
-even when WiFi credentials are already saved.
+even when WiFi credentials are already saved. The stored ETag is cleared, so the
+calendar is redrawn over the setup screen at the next successful check-in.
 
 ---
 
@@ -167,7 +175,9 @@ e. **Other HTTP error** (connection refused, timeout, 5xx) → try next mDNS res
   plus instructions: "Home Assistant non trouvé — scannez pour entrer l'adresse"
 - User scans QR → opens a simple form in their browser → enters HA URL → submits
 - ESP32 saves the URL and immediately retries `discoverAndAnnounce()`
-- If no submission within 5 minutes → sleep 5 minutes, retry
+- If no submission within 5 minutes → sleep, with the QR screen left up. The screen
+  and form are shown **once**: later boots keep looking for HA via mDNS quietly,
+  following the error policy's retry delays (60s, backing off to 5 then 15 min)
 
 This is a distinct state from "no WiFi" (which shows the WiFiManager AP setup screen).
 The QR code URL depends on the DHCP-assigned IP, so it must be generated at runtime
@@ -362,8 +372,9 @@ The announce call on every boot ensures:
 
 | Situation | ESP32 behavior | Recovery |
 |-----------|---------------|----------|
-| WiFi connect fails | Show error → sleep 5 min | Retry; hold BOOT to reconfigure |
-| mDNS finds nothing | Show QR code to web form on device IP | User enters HA URL manually |
+| WiFi connect fails | Silent at first (calendar stays), retry in 60s; at the 5th consecutive failure (1st during setup) the `wifi_failed` error screen is drawn once and the `EinkCal-Setup` network opens for 10 min; retries back off to 5 then 15 min | Fix the network, or join the setup network to change WiFi settings; hold BOOT to reconfigure at any time |
+| Setup portal times out (first-time setup or BOOT held) | Setup screen stays → sleep 5 min | Next boot starts over: the portal again if no WiFi is saved, otherwise a normal connect |
+| mDNS finds nothing (first-time setup) | Show QR code to web form on device IP, once; later boots retry mDNS quietly, backing off | User enters HA URL manually |
 | Announce 404 (no integration) | `not_installed` error screen → retry per error policy (60s, backing off) | User installs integration; ESP32 polls |
 | Announce other HTTP error | Error screen with "Code:" line → retry per error policy | Retry |
 | Announce returns `pending` | `awaiting_setup` error screen → sleep 60s (30 polls, then back-off) | User must configure in HA |
@@ -411,9 +422,9 @@ clear, helpful message on screen.
 |-------|----------------|-------|
 | **Setup mode** | QR code (WiFi AP) + QR code (config URL) + "Scan to connect" | Generated at runtime via `ricmoo/QRCode` |
 | **Connecting to WiFi** | "Connecting to WiFi..." | Brief, may not be visible (fast transition) |
-| **WiFi failed** | "WiFi connection failed" + "Hold BOOT button to reconfigure" | Must tell user how to fix it |
+| **WiFi failed** | Nothing at first (calendar stays); `wifi_failed` error screen at the 5th consecutive failure (1st during setup): "Could not join the WiFi network <name>" + QR code for the `EinkCal-Setup` network | Drawn once; the setup network is open for 10 minutes after it is drawn |
 | **Discovering HA** | "Looking for Home Assistant..." | Only shown if mDNS takes time |
-| **HA not found** | Runtime QR code → `http://<device_ip>` + "Scannez pour entrer l'adresse" | Web form served on current WiFi IP |
+| **HA not found** | Runtime QR code → `http://<device_ip>` + "Scannez pour entrer l'adresse" | Web form served on current WiFi IP. Shown once during first-time setup; later boots retry quietly |
 | **Integration not installed** | `not_installed` error screen | Polls every 60s, backing off per the error policy, until endpoint appears |
 | **Waiting for HA config** | `awaiting_setup` error screen: "Integration: WAITING FOR SETUP" + "open Settings > Devices & services and add the discovered E-Ink Calendar" | Critical for Path B — user needs to know what to do next. Drawn at the first poll |
 | **Fetching calendar** | "Updating calendar..." | Brief transition state |
@@ -424,11 +435,11 @@ clear, helpful message on screen.
 ### Implementation notes for display messages
 
 - `display_show_setup_screen()` — runtime QR codes via `ricmoo/QRCode`
-- `display_show_error_screen()` — every error and waiting state after WiFi
-  connects, with text built by `error_screen.h` (same layout for every problem:
+- `display_show_error_screen()` — every error and waiting state, including a
+  WiFi failure, with text built by `error_screen.h` (same layout for every problem:
   failing layer, WiFi / Home Assistant / Integration status rows, cause and
   recovery, "Code:" line). See "Error policy" in `CLAUDE.md`.
-- `display_show_error(message)` — still used for the WiFi failure path
+- `display_show_error(message)` — no longer called by the firmware
 - All messages should be readable at arm's length (large e-ink text)
 - Screen text is English
 
