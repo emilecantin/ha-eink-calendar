@@ -367,6 +367,47 @@ void test_no_screen_without_a_problem(void) {
     TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_NONE));
 }
 
+// --- First-time setup: someone is standing at the device ---
+
+void test_during_setup_the_screen_is_drawn_at_the_first_failure(void) {
+    // "Add this device in Home Assistant" must not wait five minutes.
+    ErrorState state = state_after_failures(1, PROBLEM_AWAITING_SETUP);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_AWAITING_SETUP));
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_AWAITING_SETUP, true));
+}
+
+void test_during_setup_the_screen_is_still_drawn_once_per_problem(void) {
+    ErrorState state = state_after_failures(1, PROBLEM_AWAITING_SETUP);
+    error_state_mark_shown(&state, PROBLEM_AWAITING_SETUP);
+    error_state_record_failure(&state, PROBLEM_AWAITING_SETUP);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_AWAITING_SETUP, true));
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_NOT_INSTALLED, true));
+}
+
+void test_awaiting_setup_keeps_polling_quickly_for_a_while(void) {
+    // The user adds the device in HA and expects the calendar soon after,
+    // not up to 15 minutes later.
+    TEST_ASSERT_EQUAL_UINT32(60, error_retry_delay(1, PROBLEM_AWAITING_SETUP));
+    TEST_ASSERT_EQUAL_UINT32(60, error_retry_delay(ERROR_SCREEN_THRESHOLD + 5,
+                                                   PROBLEM_AWAITING_SETUP));
+    TEST_ASSERT_EQUAL_UINT32(60, error_retry_delay(ERROR_SETUP_QUICK_POLLS - 1,
+                                                   PROBLEM_AWAITING_SETUP));
+}
+
+void test_awaiting_setup_backs_off_if_nobody_comes(void) {
+    // A device left unconfigured for days must not poll every minute forever.
+    TEST_ASSERT_EQUAL_UINT32(900, error_retry_delay(ERROR_SETUP_QUICK_POLLS,
+                                                    PROBLEM_AWAITING_SETUP));
+    TEST_ASSERT_EQUAL_UINT32(900, error_retry_delay(1000, PROBLEM_AWAITING_SETUP));
+}
+
+void test_other_problems_use_the_standard_backoff(void) {
+    TEST_ASSERT_EQUAL_UINT32(300, error_retry_delay(ERROR_SCREEN_THRESHOLD,
+                                                    PROBLEM_HA_NO_ANSWER));
+    TEST_ASSERT_EQUAL_UINT32(900, error_retry_delay(ERROR_SCREEN_THRESHOLD + 3,
+                                                    PROBLEM_NOT_INSTALLED));
+}
+
 // --- Manual recovery offered on the screen ---
 
 void test_network_problem_offers_the_wifi_setup_portal(void) {
@@ -431,6 +472,11 @@ int main(int argc, char** argv) {
     RUN_TEST(test_screen_drawn_once_per_problem);
     RUN_TEST(test_screen_redrawn_when_the_problem_changes);
     RUN_TEST(test_no_screen_without_a_problem);
+    RUN_TEST(test_during_setup_the_screen_is_drawn_at_the_first_failure);
+    RUN_TEST(test_during_setup_the_screen_is_still_drawn_once_per_problem);
+    RUN_TEST(test_awaiting_setup_keeps_polling_quickly_for_a_while);
+    RUN_TEST(test_awaiting_setup_backs_off_if_nobody_comes);
+    RUN_TEST(test_other_problems_use_the_standard_backoff);
     RUN_TEST(test_network_problem_offers_the_wifi_setup_portal);
     RUN_TEST(test_home_assistant_problems_offer_the_address_form);
     RUN_TEST(test_integration_problems_are_fixed_in_home_assistant);

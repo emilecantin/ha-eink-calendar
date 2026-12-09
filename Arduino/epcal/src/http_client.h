@@ -8,6 +8,14 @@
 // OTA download buffer size (heap-allocated, must be power of 2 for flash alignment)
 #define OTA_BUFFER_SIZE 4096
 
+// Why a request to Home Assistant failed, beyond its HTTP status. Feeds
+// error_classify_request() and the "Code:" line of the error screen.
+struct RequestFailure {
+  bool dns_failed;      // The HA hostname could not be resolved
+  int tls_error;        // mbedTLS handshake error (negative), 0 if none
+  char reply_text[64];  // Start of HA's error reply body (untrusted)
+};
+
 // Result of a fetch operation
 enum FetchResult {
   FETCH_OK,            // 200 - new content downloaded
@@ -28,6 +36,7 @@ struct FetchResponse {
   FetchResult result;
   char new_etag[33];   // ETag from response (if 200)
   int http_code;       // HTTP status code
+  RequestFailure failure;  // Details when the request failed
   size_t bytes_read;   // Number of bytes downloaded
   int refresh_interval; // From X-Refresh-Interval header (-1 if absent)
   OtaInfo ota;         // OTA info from check response headers
@@ -49,6 +58,7 @@ struct AnnounceResponse {
   BitmapEndpoints endpoints;
   OtaInfo ota;
   int http_code;
+  RequestFailure failure;  // Details when status is ANNOUNCE_ERROR
 };
 
 /**

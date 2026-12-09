@@ -8,7 +8,7 @@ struct Config {
   char ha_url[128];            // Home Assistant URL (from mDNS or manual override)
   char entry_id[64];           // Config entry ID (from announce response)
   uint32_t refresh_interval;   // seconds, default 900 (15 min)
-  bool configured;             // true if config has been set
+  bool configured;             // true once HA has accepted the device at the current address
   bool discovered;             // true if device has been discovered by HA
 };
 

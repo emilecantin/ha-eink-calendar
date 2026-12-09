@@ -12,23 +12,21 @@ bool config_load(Config* config) {
 
   config->configured = preferences.getBool("configured", false);
 
-  if (!config->configured) {
-    preferences.end();
-    // Set defaults
-    config->ha_url[0] = '\0';
-    config->entry_id[0] = '\0';
-    config->refresh_interval = DEFAULT_REFRESH_INTERVAL;
-    config->discovered = false;
-    return false;
-  }
+  // Defaults, for keys that were never written
+  config->ha_url[0] = '\0';
+  config->entry_id[0] = '\0';
 
+  // Everything is loaded whether or not `configured` is set. The address in
+  // particular must survive while HA hasn't accepted the device yet: a URL
+  // typed into the form, or an instance still waiting for the user, is what
+  // the next boot has to retry.
   preferences.getString("ha_url", config->ha_url, sizeof(config->ha_url));
   preferences.getString("entry_id", config->entry_id, sizeof(config->entry_id));
   config->refresh_interval = preferences.getUInt("refresh_int", DEFAULT_REFRESH_INTERVAL);
   config->discovered = preferences.getBool("discovered", false);
 
   preferences.end();
-  return true;
+  return config->configured;
 }
 
 void config_save(const Config* config) {

@@ -147,15 +147,17 @@ c. **First announce for this MAC** →
    - ESP32 saves this URL, stops trying other instances.
 
 d. **404** → integration not installed on this HA instance. ESP32 saves the URL
-   (HA is there, just not ready) and shows "Integration non installee — Installez
-   'E-Ink Calendar' dans HACS". Polls every 30s until the endpoint appears.
+   (HA is there, just not ready) and shows the `not_installed` error screen.
+   Retries follow the firmware error policy (60s, backing off to 5 then 15 min —
+   see "Error policy" in `CLAUDE.md`).
 
 e. **Other HTTP error** (connection refused, timeout, 5xx) → try next mDNS result.
 
 ### When pending
 
-- Display shows: "Waiting for Home Assistant" / "Configure in Settings > Devices"
-- Deep sleep 30 seconds
+- Display shows the `awaiting_setup` error screen (drawn once, at the first poll)
+- Deep sleep 60 seconds for the first 30 polls, then the error policy's back-off
+  (5 min, then 15 min)
 - On wake, announces to the saved URL directly (no mDNS re-discovery needed)
 
 ### When no instances found or all fail
@@ -362,9 +364,9 @@ The announce call on every boot ensures:
 |-----------|---------------|----------|
 | WiFi connect fails | Show error → sleep 5 min | Retry; hold BOOT to reconfigure |
 | mDNS finds nothing | Show QR code to web form on device IP | User enters HA URL manually |
-| Announce 404 (no integration) | "Installez E-Ink Calendar dans HACS" → sleep 30s | User installs integration; ESP32 polls |
-| Announce other HTTP error | Show error with code → sleep 30s | Retry |
-| Announce returns `pending` | Show "Waiting for HA" → sleep 30s | User must configure in HA |
+| Announce 404 (no integration) | `not_installed` error screen → retry per error policy (60s, backing off) | User installs integration; ESP32 polls |
+| Announce other HTTP error | Error screen with "Code:" line → retry per error policy | Retry |
+| Announce returns `pending` | `awaiting_setup` error screen → sleep 60s (30 polls, then back-off) | User must configure in HA |
 | Bitmap 403 (MAC mismatch) | Log error → sleep | Device may need re-onboarding |
 | Bitmap 503 (no data yet) | Retry after sleep | Coordinator is still fetching data |
 | Bitmap 500 (render error) | Show error → sleep | Check HA logs |
@@ -412,48 +414,45 @@ clear, helpful message on screen.
 | **WiFi failed** | "WiFi connection failed" + "Hold BOOT button to reconfigure" | Must tell user how to fix it |
 | **Discovering HA** | "Looking for Home Assistant..." | Only shown if mDNS takes time |
 | **HA not found** | Runtime QR code → `http://<device_ip>` + "Scannez pour entrer l'adresse" | Web form served on current WiFi IP |
-| **Integration not installed** | "Integration non installee" + "Installez 'E-Ink Calendar' dans HACS" | Polls every 30s until endpoint appears |
-| **Waiting for HA config** | "Waiting for Home Assistant" + "Open Settings → Devices & Services" | Critical for Path B — user needs to know what to do next |
+| **Integration not installed** | `not_installed` error screen | Polls every 60s, backing off per the error policy, until endpoint appears |
+| **Waiting for HA config** | `awaiting_setup` error screen: "Integration: WAITING FOR SETUP" + "open Settings > Devices & services and add the discovered E-Ink Calendar" | Critical for Path B — user needs to know what to do next. Drawn at the first poll |
 | **Fetching calendar** | "Updating calendar..." | Brief transition state |
 | **Calendar displayed** | The actual rendered calendar | Normal operation |
-| **Announce error** | "Connection error (HTTP XXX)" | Technical, but at least gives a code |
-| **Render/download error** | "Download failed" + endpoint name | For debugging |
+| **Announce error** | Error screen for the classified problem, with a "Code:" line (problem name + HTTP status / TLS code) | Drawn at the first failure during setup, at the 5th consecutive failure afterwards |
+| **Render/download error** | Nothing at first (calendar stays); `download_failed` error screen at the 5th consecutive failure | See "Error policy" in `CLAUDE.md` |
 
 ### Implementation notes for display messages
 
 - `display_show_setup_screen()` — runtime QR codes via `ricmoo/QRCode`
-- `display_show_message(title, subtitle)` — used for "Waiting for HA", needs to exist
-- `display_show_error(message)` — for error states, needs to exist
+- `display_show_error_screen()` — every error and waiting state after WiFi
+  connects, with text built by `error_screen.h` (same layout for every problem:
+  failing layer, WiFi / Home Assistant / Integration status rows, cause and
+  recovery, "Code:" line). See "Error policy" in `CLAUDE.md`.
+- `display_show_error(message)` — still used for the WiFi failure path
 - All messages should be readable at arm's length (large e-ink text)
-- Consider adding a small QR code to the "Waiting for HA" screen that links to
-  the HA integrations page (`http://<ha_url>/config/integrations`) — requires knowing
-  the HA URL at that point (which we do, from Step 3)
+- Screen text is English
 
-### Critical UX for "Waiting for HA config" state
+### "Waiting for HA config" state
 
 This is the most confusing moment for Path B users. The device is on their WiFi,
-has found HA, but the user hasn't configured it yet. The display message must be
-extremely clear:
+has found HA, but the user hasn't configured it yet. The `awaiting_setup` screen
+says so and where to go:
 
 ```
-+------------------------------------------+
-|                                          |
-|     Appareil trouvé!                     |
-|                                          |
-|     Ouvrez Home Assistant pour           |
-|     terminer la configuration:           |
-|                                          |
-|     Paramètres → Appareils & Services    |
-|                                          |
-|     [QR CODE → HA integrations page]     |
-|                                          |
-+------------------------------------------+
+Problem: E-Ink Calendar integration
+
+WiFi:            OK (<network>, IP <device ip>)
+Home Assistant:  OK
+Integration:     WAITING FOR SETUP
+
+Home Assistant has found this device but it is not set up yet.
+In Home Assistant, open Settings > Devices & services
+and add the discovered E-Ink Calendar.
+Address: <ha url>
 ```
 
-This requires:
-1. Knowing `config.ha_url` (available after Step 3)
-2. Runtime QR code generation (or a pre-rendered fallback without QR)
-3. French locale (matching the rest of the project)
+The device then polls every 60 s (for 30 polls, then backs off) and draws the
+calendar as soon as HA reports it configured.
 
 ---
 
