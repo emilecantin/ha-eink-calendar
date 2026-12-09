@@ -107,11 +107,11 @@ struct ErrorState {
   uint32_t magic;
   uint32_t failures;      // Consecutive failed boots since the last progress
   uint8_t shown_problem;  // Problem whose screen is on the panel, or NONE
-  uint8_t failing_layer;  // ErrorLayer of the last named failure, or NONE
+  uint8_t furthest_layer; // Latest ErrorLayer failed at since the last success
 };
 
 // Changes whenever the struct does, so state left by older firmware is reset
-#define ERROR_STATE_MAGIC 0xE4C0A702u
+#define ERROR_STATE_MAGIC 0xE4C0A703u
 
 // HTTPClient error codes the policy cares about, mirrored here to keep this
 // header free of Arduino dependencies.
@@ -227,7 +227,7 @@ inline void error_state_validate(ErrorState* state, bool power_on_reset) {
     state->magic = ERROR_STATE_MAGIC;
     state->failures = 0;
     state->shown_problem = PROBLEM_NONE;
-    state->failing_layer = LAYER_NONE;
+    state->furthest_layer = LAYER_NONE;
   }
 }
 
@@ -240,19 +240,24 @@ inline void error_state_validate(ErrorState* state, bool power_on_reset) {
  * the new problem gets its own silent retries before its screen. (After a
  * power cut the router is often back before Home Assistant is.)
  *
- * Failing earlier than last time, a different problem in the same layer, or
- * a local fault (PROBLEM_NONE) is not progress and keeps counting.
+ * Only the *first* time a layer is reached counts as progress — the test is
+ * against the furthest layer failed at since the last success. Otherwise a
+ * marginal network alternating with a later problem would restart the count
+ * on every other boot: no back-off, no screen, no recovery, forever.
+ *
+ * Failing earlier, failing again where it already failed, a different
+ * problem in the same layer, or a local fault (PROBLEM_NONE) keeps counting.
  *
  * shown_problem is left alone: it records what is on the panel, which only
  * a redraw changes.
  */
 inline void error_state_record_failure(ErrorState* state, Problem problem) {
   const ErrorLayer layer = error_layer(problem);
-  if (layer != LAYER_NONE) {
-    if (state->failing_layer != LAYER_NONE && layer > state->failing_layer) {
+  if (layer != LAYER_NONE && layer > state->furthest_layer) {
+    if (state->furthest_layer != LAYER_NONE) {
       state->failures = 0;
     }
-    state->failing_layer = (uint8_t)layer;
+    state->furthest_layer = (uint8_t)layer;
   }
   state->failures++;
 }
@@ -260,7 +265,7 @@ inline void error_state_record_failure(ErrorState* state, Problem problem) {
 inline void error_state_record_success(ErrorState* state) {
   state->failures = 0;
   state->shown_problem = PROBLEM_NONE;
-  state->failing_layer = LAYER_NONE;
+  state->furthest_layer = LAYER_NONE;
 }
 
 /** Record that this problem's screen is (about to be) on the panel. */
@@ -316,8 +321,8 @@ inline RecoveryStep error_recovery_step(const ErrorState* state, Problem problem
  *    waiting protects nothing, and the panel would claim e.g. "WiFi FAILED"
  *    while WiFi works and Home Assistant is what fails.
  *  - With an error screen for a *later* layer on the panel (things got
- *    worse), past the threshold again — so a flapping network can't redraw
- *    the panel on every boot.
+ *    worse), past the normal threshold again, even during setup — so a
+ *    flapping network can't redraw the panel on every boot.
  *
  * @param setting_up  The device has never been fully configured. Someone is
  *                    standing at it, so the screen appears at the first
@@ -329,8 +334,9 @@ inline bool error_should_draw_screen(const ErrorState* state, Problem problem,
     return false;
   }
   const Problem shown = (Problem)state->shown_problem;
-  if (shown != PROBLEM_NONE && error_layer(problem) >= error_layer(shown)) {
-    return true;
+  if (shown != PROBLEM_NONE) {
+    return error_layer(problem) >= error_layer(shown) ||
+           state->failures >= ERROR_SCREEN_THRESHOLD;
   }
   const uint32_t threshold = setting_up ? 1 : ERROR_SCREEN_THRESHOLD;
   return state->failures >= threshold;

@@ -456,9 +456,59 @@ void test_getting_less_far_keeps_counting(void) {
     ErrorState state = state_after_failures(3, PROBLEM_HA_NO_ANSWER);
     error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
     TEST_ASSERT_EQUAL_UINT32(4, state.failures);
-    // ...but WiFi then working again is progress, like any other time
+    // ...and getting back to where it already failed is not progress either
     error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    TEST_ASSERT_EQUAL_UINT32(5, state.failures);
+}
+
+void test_flapping_between_two_layers_still_backs_off_and_shows_a_screen(void) {
+    // Marginal WiFi while Home Assistant is down: WiFi, HA, WiFi, HA... If
+    // every return to the later layer restarted the count, the device would
+    // retry every minute forever and never say anything.
+    ErrorState state = fresh_state();
+    for (int i = 0; i < 10; i++) {
+        error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+        error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    }
+    TEST_ASSERT_EQUAL_UINT32(900, error_retry_delay(state.failures, PROBLEM_HA_NO_ANSWER));
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_NO_ANSWER));
+    TEST_ASSERT_EQUAL(RECOVERY_REDISCOVER, error_recovery_step(&state, PROBLEM_HA_NO_ANSWER));
+}
+
+void test_the_count_restarts_at_most_once_per_layer(void) {
+    ErrorState state = state_after_failures(6, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);   // progress
     TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+    error_state_record_failure(&state, PROBLEM_HA_ERROR);       // progress
+    TEST_ASSERT_EQUAL_UINT32(1, state.failures);
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_ERROR);
+    TEST_ASSERT_EQUAL_UINT32(4, state.failures);
+}
+
+void test_a_different_problem_in_the_same_layer_replaces_the_screen_at_once(void) {
+    ErrorState state = state_after_failures(9, PROBLEM_WIFI_FAILED);
+    error_state_mark_shown(&state, PROBLEM_WIFI_FAILED);
+    error_state_record_failure(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_mark_shown(&state, PROBLEM_HA_NO_ANSWER);
+    error_state_record_failure(&state, PROBLEM_HA_TLS_REJECTED);
+    TEST_ASSERT_EQUAL_UINT32(2, state.failures);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_HA_TLS_REJECTED));
+}
+
+void test_falling_back_waits_for_the_threshold_even_during_setup(void) {
+    // "Waiting for setup" is showing and WiFi misses one boot: don't swap
+    // screens and open the setup network for a blip.
+    ErrorState state = state_after_failures(1, PROBLEM_AWAITING_SETUP);
+    error_state_mark_shown(&state, PROBLEM_AWAITING_SETUP);
+    for (int i = 0; i < ERROR_SCREEN_THRESHOLD - 2; i++) {
+        error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    }
+    TEST_ASSERT_EQUAL_UINT32(ERROR_SCREEN_THRESHOLD - 1, state.failures);
+    TEST_ASSERT_FALSE(error_should_draw_screen(&state, PROBLEM_WIFI_FAILED, true));
+    error_state_record_failure(&state, PROBLEM_WIFI_FAILED);
+    TEST_ASSERT_TRUE(error_should_draw_screen(&state, PROBLEM_WIFI_FAILED, true));
 }
 
 void test_a_different_problem_in_the_same_layer_keeps_counting(void) {
@@ -597,6 +647,10 @@ int main(int argc, char** argv) {
     RUN_TEST(test_wifi_working_restarts_the_count_even_straight_to_the_integration);
     RUN_TEST(test_the_new_layer_then_counts_up_to_its_own_screen);
     RUN_TEST(test_getting_less_far_keeps_counting);
+    RUN_TEST(test_flapping_between_two_layers_still_backs_off_and_shows_a_screen);
+    RUN_TEST(test_the_count_restarts_at_most_once_per_layer);
+    RUN_TEST(test_a_different_problem_in_the_same_layer_replaces_the_screen_at_once);
+    RUN_TEST(test_falling_back_waits_for_the_threshold_even_during_setup);
     RUN_TEST(test_a_different_problem_in_the_same_layer_keeps_counting);
     RUN_TEST(test_a_local_fault_keeps_counting);
     RUN_TEST(test_success_forgets_the_failing_layer);
